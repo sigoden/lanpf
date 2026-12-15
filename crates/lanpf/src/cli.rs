@@ -12,7 +12,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// List devices authorized to access this machine.
+    /// List devices with an authorization relationship in either direction.
     Peers(JsonArgs),
     /// Authorize one or more devices to access this machine, or pick from a scan.
     Grant(GrantArgs),

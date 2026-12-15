@@ -17,7 +17,7 @@
 - The target must be online to be granted (it must run `lanpf serve`).
 - The grant is one-way; authorize the other direction separately if needed.
 - IPv6 link-local addresses need a scope id (`fe80::1%eth0`), and the `%` form is not parsed; prefer IPv4 or global IPv6.
-- `lanpf peers` lists this machine's authorized devices; offline entries are kept and marked `offline` (online entries sort first).
+- `lanpf peers` lists devices with an authorization relationship in either direction, marked `inbound`, `outbound` or `both`; offline entries are kept and marked `offline` (online entries sort first).
 
 ## Exposure
 

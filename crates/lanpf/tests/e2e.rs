@@ -1068,33 +1068,50 @@ async fn peer_set_address_updates_the_record() {
 async fn peer_list_and_selector_forms() {
     let a = Node::start().await;
     let b = Node::start().await;
-    let _ = pair(&a, &b).await;
-    a.wait_online(1).await;
-
-    // Authorization is one-way: the host lists the consumer, the consumer
-    // does not list the host as an authorized device.
-    let allowed: PeerListResult = b.call_ok(Command::PeerList).await;
-    assert_eq!(allowed.peers.len(), 1);
-    assert_eq!(allowed.peers[0].port, a.port);
-    assert!(allowed.peers[0].online);
-    let consumer: PeerListResult = a.call_ok(Command::PeerList).await;
-    assert!(consumer.peers.is_empty());
-
-    let text = b.cli(&["peers"]);
-    assert!(text.status.success(), "{text:?}");
-    let stdout = String::from_utf8_lossy(&text.stdout);
-    assert!(stdout.contains("ID"), "{stdout}");
-    assert!(
-        stdout.contains(&a.device_id().await.to_string()),
-        "{stdout}"
-    );
-    assert!(stdout.contains("online"), "{stdout}");
 
     let empty = a.cli(&["peers"]);
     assert!(empty.status.success(), "{empty:?}");
     let stderr = String::from_utf8_lossy(&empty.stderr);
     assert!(stderr.contains("lanpf grant"), "{stderr}");
     assert!(!stderr.contains("lanpf peer grant"), "{stderr}");
+
+    let _ = pair(&a, &b).await;
+    a.wait_online(1).await;
+
+    // Authorization is one-way: each side sees the same device with the
+    // direction from its own point of view.
+    let allowed: PeerListResult = b.call_ok(Command::PeerList).await;
+    assert_eq!(allowed.peers.len(), 1);
+    assert_eq!(allowed.peers[0].port, a.port);
+    assert_eq!(allowed.peers[0].direction, PeerDirection::Inbound);
+    assert!(allowed.peers[0].online);
+    let consumer: PeerListResult = a.call_ok(Command::PeerList).await;
+    assert_eq!(consumer.peers.len(), 1);
+    assert_eq!(consumer.peers[0].id, b.device_id().await);
+    assert_eq!(consumer.peers[0].direction, PeerDirection::Outbound);
+
+    let text = b.cli(&["peers"]);
+    assert!(text.status.success(), "{text:?}");
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(stdout.contains("ID"), "{stdout}");
+    assert!(stdout.contains("DIRECTION"), "{stdout}");
+    assert!(
+        stdout.contains(&a.device_id().await.to_string()),
+        "{stdout}"
+    );
+    assert!(stdout.contains("inbound"), "{stdout}");
+    assert!(stdout.contains("online"), "{stdout}");
+
+    let consumer_text = a.cli(&["peers"]);
+    assert!(consumer_text.status.success(), "{consumer_text:?}");
+    let consumer_stdout = String::from_utf8_lossy(&consumer_text.stdout);
+    assert!(consumer_stdout.contains("outbound"), "{consumer_stdout}");
+
+    let consumer_json = a.cli(&["peers", "--json"]);
+    assert!(consumer_json.status.success(), "{consumer_json:?}");
+    let consumer_value: serde_json::Value =
+        serde_json::from_slice(&consumer_json.stdout).expect("valid json");
+    assert_eq!(consumer_value["peers"][0]["direction"], "outbound");
 
     let echo_port = start_echo_server();
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1239,8 +1256,11 @@ async fn grant_is_one_way() {
     let host_view: PeerListResult = b.call_ok(Command::PeerList).await;
     assert_eq!(host_view.peers.len(), 1);
     assert_eq!(host_view.peers[0].port, a.port);
+    assert_eq!(host_view.peers[0].direction, PeerDirection::Inbound);
     let consumer_view: PeerListResult = a.call_ok(Command::PeerList).await;
-    assert!(consumer_view.peers.is_empty());
+    assert_eq!(consumer_view.peers.len(), 1);
+    assert_eq!(consumer_view.peers[0].port, b.port);
+    assert_eq!(consumer_view.peers[0].direction, PeerDirection::Outbound);
 
     let echo_port = start_echo_server();
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1257,6 +1277,20 @@ async fn grant_is_one_way() {
         echo_roundtrip(local, b"consumer to host"),
         b"consumer to host".to_vec()
     );
+
+    // Authorizing the reverse direction collapses into one `both` row per side.
+    let _ = pair(&b, &a).await;
+    b.wait_online(1).await;
+    let host_view: PeerListResult = b.call_ok(Command::PeerList).await;
+    assert_eq!(host_view.peers.len(), 1);
+    assert_eq!(host_view.peers[0].direction, PeerDirection::Both);
+    let consumer_view: PeerListResult = a.call_ok(Command::PeerList).await;
+    assert_eq!(consumer_view.peers.len(), 1);
+    assert_eq!(consumer_view.peers[0].direction, PeerDirection::Both);
+    let text = a.cli(&["peers"]);
+    assert!(text.status.success(), "{text:?}");
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(stdout.contains("both"), "{stdout}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1611,6 +1645,7 @@ async fn peers_and_ports_include_offline_devices() {
     let online: PeerListResult = b.call_ok(Command::PeerList).await;
     assert_eq!(online.peers.len(), 1);
     assert!(online.peers[0].online);
+    assert_eq!(online.peers[0].direction, PeerDirection::Inbound);
     let a_id = a.device_id().await;
     let text = b.cli(&["peers"]);
     assert!(text.status.success(), "{text:?}");
@@ -1637,6 +1672,7 @@ async fn peers_and_ports_include_offline_devices() {
     assert_eq!(value["schema"], 2);
     assert_eq!(value["peers"][0]["online"], false);
     assert_eq!(value["peers"][0]["id"], a_id.to_string());
+    assert_eq!(value["peers"][0]["direction"], "inbound");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

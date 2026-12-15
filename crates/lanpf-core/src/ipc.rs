@@ -50,7 +50,7 @@ pub enum Command {
     PeerRevoke {
         peers: Vec<String>,
     },
-    /// List devices authorized to access this machine.
+    /// List devices with an authorization relationship in either direction.
     PeerList,
     /// Override the address used to reach a known device.
     PeerSetAddress {
@@ -307,6 +307,44 @@ pub struct PeerSetAddressResult {
     pub retrying: bool,
 }
 
+/// Which authorization direction a `lanpf peers` entry describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerDirection {
+    /// This machine authorized the device to access this machine (`may_connect`).
+    #[default]
+    Inbound,
+    /// The device authorized this machine to access it (`may_dial`).
+    Outbound,
+    /// Both machines authorized each other.
+    Both,
+}
+
+impl PeerDirection {
+    pub fn from_flags(may_connect: bool, may_dial: bool) -> Option<Self> {
+        match (may_connect, may_dial) {
+            (true, true) => Some(Self::Both),
+            (true, false) => Some(Self::Inbound),
+            (false, true) => Some(Self::Outbound),
+            (false, false) => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbound => "inbound",
+            Self::Outbound => "outbound",
+            Self::Both => "both",
+        }
+    }
+}
+
+impl std::fmt::Display for PeerDirection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerListEntry {
     /// Full device UUID.
@@ -314,6 +352,9 @@ pub struct PeerListEntry {
     pub name: String,
     pub address: String,
     pub port: u16,
+    /// Direction of the authorization relationship.
+    #[serde(default)]
+    pub direction: PeerDirection,
     pub online: bool,
     pub since: i64,
     /// SHA-256 of the device public key, hex encoded.
