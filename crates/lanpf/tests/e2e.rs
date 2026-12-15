@@ -1461,7 +1461,9 @@ async fn expose_range_covers_non_listening_ports() {
         let Some(lo) = inside_listening.checked_sub(10) else {
             continue;
         };
-        let hi = lo + 100;
+        let Some(hi) = lo.checked_add(100) else {
+            continue;
+        };
         if lo <= 1024 || hi >= 60_000 {
             continue;
         }
