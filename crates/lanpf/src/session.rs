@@ -273,6 +273,11 @@ impl StreamLimiter {
     }
 }
 
+struct ControlWrite {
+    message: ControlMessage,
+    ack: Option<oneshot::Sender<()>>,
+}
+
 pub struct SessionHandle {
     pub id: Uuid,
     pub peer_id: Uuid,
@@ -284,7 +289,7 @@ pub struct SessionHandle {
     exposure: RwLock<ExposureView>,
     inventory_received: AtomicBool,
     exposure_received: AtomicBool,
-    control_tx: mpsc::Sender<ControlMessage>,
+    control_tx: mpsc::Sender<ControlWrite>,
     open_tx: mpsc::Sender<OpenRequest>,
     limiter: Arc<StreamLimiter>,
     pub cancel: CancellationToken,
@@ -317,7 +322,29 @@ impl SessionHandle {
     }
 
     pub async fn send(&self, message: ControlMessage) {
-        let _ = self.control_tx.send(message).await;
+        let _ = self
+            .control_tx
+            .send(ControlWrite { message, ack: None })
+            .await;
+    }
+
+    /// Send a control message and wait until it has been written to the
+    /// session stream. This keeps a message that precedes a session close
+    /// (such as `RuleRemove` during revoke) from being dropped by cancellation.
+    pub async fn send_and_flush(&self, message: ControlMessage) {
+        let (ack, rx) = oneshot::channel();
+        if self
+            .control_tx
+            .send(ControlWrite {
+                message,
+                ack: Some(ack),
+            })
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let _ = rx.await;
     }
 
     pub async fn open_stream(&self, parent: &CancellationToken) -> Result<(Stream, StreamPermit)> {
@@ -548,7 +575,7 @@ impl Daemon {
             self.remember_observed_address(&peer, source.ip(), peer_agent_port);
         }
 
-        let (control_tx, control_rx) = mpsc::channel::<ControlMessage>(256);
+        let (control_tx, control_rx) = mpsc::channel::<ControlWrite>(256);
         let handle = Arc::new(SessionHandle {
             id: Uuid::new_v4(),
             peer_id,
@@ -930,16 +957,19 @@ impl Daemon {
 
 async fn control_writer(
     mut writer: tokio::io::WriteHalf<tokio_util::compat::Compat<Stream>>,
-    mut rx: mpsc::Receiver<ControlMessage>,
+    mut rx: mpsc::Receiver<ControlWrite>,
     cancel: CancellationToken,
 ) {
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
-            message = rx.recv() => match message {
-                Some(message) => {
+            write = rx.recv() => match write {
+                Some(ControlWrite { message, ack }) => {
                     if write_json(&mut writer, &message).await.is_err() {
                         break;
+                    }
+                    if let Some(ack) = ack {
+                        let _ = ack.send(());
                     }
                 }
                 None => break,

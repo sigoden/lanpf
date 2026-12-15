@@ -311,7 +311,7 @@ impl Daemon {
         }
         if let Some(handle) = self.sessions.get(rule.peer_id) {
             handle
-                .send(ControlMessage::RuleRemove {
+                .send_and_flush(ControlMessage::RuleRemove {
                     rule_id: rule.rule_id,
                 })
                 .await;
