@@ -316,7 +316,8 @@ pub enum PeerRelation {
     None,
     /// This machine authorized the device to access this machine (`may_connect`).
     Granted,
-    /// The device authorized this machine (`may_dial`), shown only while online.
+    /// The device authorized this machine (`may_dial`), shown only while an
+    /// authenticated session is active.
     GrantedBy,
 }
 

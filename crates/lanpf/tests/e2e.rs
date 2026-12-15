@@ -1614,6 +1614,9 @@ async fn revoke_drops_session_and_cleans_inbound() {
         echo_roundtrip(listen_port, b"before revoke"),
         b"before revoke".to_vec()
     );
+    let consumer_view: PeerListResult = a.call_ok(Command::PeerList).await;
+    assert_eq!(consumer_view.peers.len(), 1);
+    assert_eq!(consumer_view.peers[0].relation, PeerRelation::GrantedBy);
 
     let revoked: PeerRevokeResult = b
         .call_ok(Command::PeerRevoke {
@@ -1625,6 +1628,14 @@ async fn revoke_drops_session_and_cleans_inbound() {
     a.wait_offline().await;
     b.wait_inbound_empty().await;
     a.wait_rule_state(listen_port, RuleState::PeerOffline).await;
+    let consumer_view: PeerListResult = a.call_ok(Command::PeerList).await;
+    assert!(
+        consumer_view
+            .peers
+            .iter()
+            .all(|peer| peer.relation != PeerRelation::GrantedBy),
+        "{consumer_view:?}"
+    );
 
     let err = a
         .call_err(Command::ForwardAdd {

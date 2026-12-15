@@ -6,7 +6,7 @@
 //! C's record is not a reciprocal authorization: it is only a pinned server
 //! identity.
 
-use crate::daemon::{internal, ipc_err, Daemon, DISAMBIGUATE_HINT, DISCOVERY_LIVE};
+use crate::daemon::{internal, ipc_err, Daemon, DISAMBIGUATE_HINT};
 use crate::db::PeerRecord;
 use crate::discovery::DiscoveredPeer;
 use crate::session::SessionHandle;
@@ -896,13 +896,11 @@ impl Daemon {
     // ------------------------------------------------------------------
 
     pub async fn peer_list_json(&self) -> Result<serde_json::Value, IpcError> {
-        let discovered: Vec<DiscoveredPeer> = self
-            .discovery
-            .snapshot_warm()
-            .await
-            .into_iter()
-            .filter(|d| d.last_seen.elapsed() < DISCOVERY_LIVE)
-            .collect();
+        // The background discovery cache is authoritative: entries are removed
+        // on ServiceRemoved or TTL expiry, and `last_seen` only changes on
+        // occasional mDNS refresh events, so age-filtering here would hide live
+        // peers between refreshes.
+        let discovered = self.discovery.snapshot_warm().await;
         let trusted = self.db.list_trust().map_err(internal)?;
         let peers = build_peer_list(
             trusted,
@@ -991,13 +989,16 @@ fn build_peer_list(
             continue;
         }
         let discovered_peer = live.get(&record.device_id).copied();
-        let online = is_online(record.device_id) || discovered_peer.is_some();
+        let online_session = is_online(record.device_id);
+        let online = online_session || discovered_peer.is_some();
         let relation = if record.may_connect {
             PeerRelation::Granted
-        } else if online {
+        } else if online_session {
             PeerRelation::GrantedBy
         } else {
-            // A stale may_dial record for an offline device is hidden.
+            // A stale may_dial record without an active session is not proof
+            // that the peer still authorizes this machine. If the device is
+            // still discovered it falls through as a LAN-only `none` entry.
             continue;
         };
         let (address, port) = if let Some(peer) = discovered_peer {
@@ -1269,6 +1270,28 @@ mod tests {
         let stale = record(7, "gone", false, true);
         let peers = list(vec![stale], &[], &[]);
         assert!(peers.is_empty(), "{peers:?}");
+    }
+
+    #[test]
+    fn peers_demote_disconnected_may_dial_to_lan_only() {
+        let stale = record(9, "former", false, true);
+        let live = discovered(9, "former-mdns", 9);
+        let peers = list(vec![stale], &[live], &[]);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].name, "former-mdns");
+        assert_eq!(peers[0].relation, PeerRelation::None);
+        assert!(peers[0].online);
+    }
+
+    #[test]
+    fn peers_keep_discovered_entries_between_mdns_refreshes() {
+        let mut old = discovered(10, "long-lived", 10);
+        old.last_seen = Instant::now() - Duration::from_secs(300);
+        let peers = list(vec![], &[old], &[]);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].id, Uuid::from_u128(10));
+        assert_eq!(peers[0].relation, PeerRelation::None);
+        assert!(peers[0].online);
     }
 
     #[test]
