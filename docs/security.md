@@ -19,7 +19,6 @@ Trust boundaries, threat model and accepted risks. Read [explicitly accepted ris
 - Both sides use self-signed certificates; the certificate key must equal the Ed25519 public key of the trust record.
 - The agent port validates client certificates against `may_connect`; the client accepts only the exact public key of the target server.
 - No CA, hostname or system certificate store dependency; certificates only carry public keys.
-- `yamux` is layered on top: one control stream plus one data stream per proxied TCP connection.
 
 ## One-way authorization
 
@@ -38,41 +37,28 @@ S: lanpf grant C
   both: Done; C's supervisor dials S
 ```
 
-- The transcript binds both UUIDs, both nonces and both public keys, signed by both Ed25519 keys. Nonces are 32 random bytes; the handshake times out after 10 seconds and requires protocol version 3.
+- The transcript binds both UUIDs, both nonces and both public keys, signed by both Ed25519 keys; the handshake times out after 10 seconds and requires protocol version 3.
 - With mDNS, the target's `pk` TXT value must match the handshake key. This blocks simple on-path key substitution but not a forged mDNS record. Manual addresses are trust-on-first-use; compare the printed fingerprint with `lanpf daemon status` on the other device if the LAN is not trusted.
 - A changed key (device reinstall) is rejected unless the grant uses `--force`; the old key is removed from the allow-list before the new one is added.
-- `lanpf revoke` clears `may_connect`, removes the key from the allow-list, cancels the session and deletes inbound references. The consumer's `may_dial` record stays locally, but without an active session it is no longer treated as `received` or `mutual` until a later grant.
-- Each session `Hello` carries the sender's current `may_connect` decision for the peer over the authenticated TLS channel. The receiver mirrors it into its local `may_dial` flag, so a one-sided revoke clears stale mutual state when the session reconnects through the reverse grant.
+- `lanpf revoke` clears `may_connect`, removes the key from the allow-list and cancels the session. The consumer's `may_dial` record stays locally but grants no access without an active authenticated session (see risk 3).
+- Each session `Hello` carries the sender's current `may_connect` decision for the peer over the authenticated TLS channel; the receiver mirrors it into its local `may_dial` flag so a one-sided revoke clears stale mutual state on the next session.
 
 ## Exposure enforcement
 
-- Exposure is machine-wide, not per device: every authorized device sees the same set.
-- An empty `agent.expose_ports` exposes every Native listening port; entries switch to whitelist mode; ranges are stored sorted and merged.
-- Whitelisted ports need not be listening; they are advertised and become reachable when a service binds them. In all mode any non-agent target is accepted by a forwarding rule even before it listens.
-- Enforcement is server-side: `RuleUpsert` for the agent port or a non-exposed target is rejected with `RuleRejected`; a non-listening target inside the policy stores an internal inbound reference so the rule can activate later, while the data plane still checks for a Native listener before dialing. A data stream for a non-exposed port is rejected before dialing.
-- The agent port is never exposed, even inside a whitelist range; forwarding listeners are not Native inventory.
+Exposure is machine-wide and configured by `agent.expose_ports`; see [Exposure](usage.md#exposure) for its modes and configuration. The serving side enforces the policy:
+
+- A rule or data stream for the agent port or a target not allowed by the exposure policy is rejected before dialing.
+- The agent port is never exposed, even inside a whitelist range; forwarding listeners are never exposed or valid targets.
+- A whitelisted non-listening port may be the target of a rule, but a data connection still requires a local listener.
 - Hot reload keeps the previous whitelist when the new one is invalid.
 
 ## Target boundaries
 
-- Targets must pass the server's exposure policy: all mode allows any non-agent target port; whitelist mode allows only covered ports and ranges. Targets need not be listening when the rule is created, but a connection still requires a Native local listener.
-- Dial targets are chosen server-side: `127.0.0.1`, `::1`, then the address the port is bound to. Arbitrary `host:port` targets are rejected, so lanpf cannot be used as a jump host.
+Targets are chosen server-side from `127.0.0.1`, `::1`, then the address the port is bound to. Arbitrary `host:port` targets are rejected, so lanpf cannot be used as a jump host.
 
 ## Local IPC
 
-- Unix socket, mode 0600, in a runtime directory with mode 0700; Windows named pipe `\\.\pipe\lanpf-<username>-<hash>` using the process default DACL.
-- Frames are `u32 BE length + JSON`, maximum 16 MiB.
-
-## Listener exposure
-
-- The agent port (default `0.0.0.0:47811`) is the only LAN-facing listener; forwarding listeners are forced to `127.0.0.1`.
-- The agent port and forwarding listeners are never valid forwarding targets.
-- The daemon ignores `SIGPIPE`.
-
-## Low ports
-
-- Linux/macOS: a user process cannot bind `<1024`; `lanpf forward <peer> 8080:80` exits 7. Native low ports can still be exposed and used as forwarding targets.
-- Windows: a normal user can usually bind `<1024`.
+Local IPC is current-user only: Unix sockets are mode 0600 in a mode 0700 runtime directory, and Windows uses a named pipe with the process default DACL (see risk 8).
 
 ## Explicitly accepted risks
 
