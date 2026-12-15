@@ -65,7 +65,7 @@ impl Default for DiscoveryConfig {
     fn default() -> Self {
         Self {
             mdns: true,
-            scan_timeout_secs: 3,
+            scan_timeout_secs: 2,
         }
     }
 }
@@ -213,7 +213,7 @@ mod tests {
         assert_eq!(c.agent.listen, "0.0.0.0:47811");
         assert_eq!(c.agent.max_streams, 256);
         assert_eq!(c.agent.max_new_streams_per_sec, 100);
-        assert_eq!(c.scan_timeout(), Duration::from_secs(3));
+        assert_eq!(c.scan_timeout(), Duration::from_secs(2));
         assert_eq!(c.inventory_interval(), Duration::from_millis(2000));
     }
 

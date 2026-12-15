@@ -17,6 +17,9 @@ use uuid::Uuid;
 /// Ethernet, DHCP renewal, VPN flap) unregisters and re-registers the record,
 /// which also withdraws the stale A/AAAA records on the peers.
 const ADVERTISE_REFRESH: Duration = Duration::from_secs(60);
+/// Short grace period after daemon startup for the first mDNS responses to
+/// arrive before commands read the discovery cache.
+const STARTUP_WARMUP: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredPeer {
@@ -69,6 +72,7 @@ pub struct Discovery {
     agent_ip: IpAddr,
     /// What is currently advertised, used to detect address changes.
     advertised: Mutex<Option<Advertised>>,
+    started_at: Mutex<Option<Instant>>,
     stop: Mutex<bool>,
     stop_cv: Condvar,
 }
@@ -89,6 +93,7 @@ impl Discovery {
             self_pubkey,
             agent_ip,
             advertised: Mutex::new(None),
+            started_at: Mutex::new(None),
             stop: Mutex::new(false),
             stop_cv: Condvar::new(),
         })
@@ -105,6 +110,7 @@ impl Discovery {
         if !self.enabled {
             return Ok(());
         }
+        *self.started_at.lock().unwrap() = Some(Instant::now());
         let daemon = ServiceDaemon::new().context("start mDNS daemon")?;
 
         let addresses = local_advertise_addresses(self.agent_ip);
@@ -282,6 +288,32 @@ impl Discovery {
         let mut peers: Vec<DiscoveredPeer> = self.cache.read().unwrap().values().cloned().collect();
         peers.sort_by(|a, b| a.name.cmp(&b.name).then(a.uuid.cmp(&b.uuid)));
         peers
+    }
+
+    /// Snapshot for commands that should not block on a full scan. On a fresh
+    /// daemon an empty cache may simply mean the first mDNS responses have not
+    /// arrived yet, so wait briefly for them within the startup window.
+    pub async fn snapshot_warm(&self) -> Vec<DiscoveredPeer> {
+        let snapshot = self.snapshot();
+        if !self.enabled || !snapshot.is_empty() {
+            return snapshot;
+        }
+        let Some(started_at) = *self.started_at.lock().unwrap() else {
+            return snapshot;
+        };
+        let deadline = started_at + STARTUP_WARMUP;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return self.snapshot();
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
+            let snapshot = self.snapshot();
+            if !snapshot.is_empty() {
+                return snapshot;
+            }
+        }
     }
 
     /// Drop a cached peer, e.g. after `lanpf set-address` so the explicit
@@ -526,6 +558,32 @@ mod tests {
                 IpAddr::V4(Ipv4Addr::new(192, 168, 8, 8)),
                 IpAddr::V6(Ipv6Addr::LOCALHOST)
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_snapshot_does_not_wait_when_disabled_or_never_started() {
+        let disabled = Discovery::new(
+            Uuid::nil(),
+            [0u8; 32],
+            false,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), disabled.snapshot_warm())
+                .await
+                .is_ok()
+        );
+        let unstarted = Discovery::new(
+            Uuid::nil(),
+            [0u8; 32],
+            true,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), unstarted.snapshot_warm())
+                .await
+                .is_ok()
         );
     }
 

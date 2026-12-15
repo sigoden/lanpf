@@ -33,7 +33,7 @@ The machine that exposes a service is the **host**; the machine that uses it is 
 2. On the consumer, create a forward with `lanpf forward <host> <target_port>`; the consumer learns the host as a pinned server when it is granted or when you dial its address directly.
 
 - The grant uses a one-way `FPG1` handshake on the agent port: the host stores `may_connect`, the consumer stores the host as a known server (`may_dial`) for pinning and dialing. The consumer is not authorized to be accessed by the host.
-- `lanpf peers` merges a fresh mDNS scan with local trust records. `RELATION` is `none` for a running LAN instance with no grant relationship, `granted` when this machine authorized the device (`may_connect`), and `granted_by` when the device authorized this machine (`may_dial`). Offline `granted` devices remain listed and can be revoked; `granted_by` entries are listed only while the device is online (discovered on the LAN or connected by an active session), so stale consumer records do not linger. A device with both grants appears once as `granted`. The `STATE` column is `online` or `offline`; online devices are listed first. With mDNS disabled or blocked, only `granted` devices are shown unless a session is active.
+- `lanpf peers` merges the background mDNS discovery cache with local trust records, so it returns immediately without waiting for a scan timeout (only a freshly started daemon waits up to 1 second for the first mDNS responses before an empty cache is reported). `RELATION` is `none` for a running LAN instance with no grant relationship, `granted` when this machine authorized the device (`may_connect`), and `granted_by` when the device authorized this machine (`may_dial`). Offline `granted` devices remain listed and can be revoked; `granted_by` entries are listed only while the device is online (discovered on the LAN or connected by an active session), so stale consumer records do not linger. A device with both grants appears once as `granted`. The `STATE` column is `online` or `offline`; online devices are listed first. With mDNS disabled or blocked, only `granted` devices are shown unless a session is active.
 - `--force` replaces a stored key after a device reinstall; without it a key change exits 9.
 - `lanpf revoke` clears `may_connect`, removes the key from the TLS allow-list, drops the session and deletes inbound references. It works for offline devices by ID or name. The consumer's server record stays and reports offline until a later grant.
 - `lanpf grant --json` requires at least one PEER and returns `{schema, granted, failed}`; any failed item makes the command exit non-zero.
@@ -176,7 +176,7 @@ expose_ports = []
 
 [discovery]
 mdns = true
-scan_timeout_secs = 3
+scan_timeout_secs = 2
 
 [inventory]
 interval_ms = 2000

@@ -896,8 +896,10 @@ impl Daemon {
     // ------------------------------------------------------------------
 
     pub async fn peer_list_json(&self) -> Result<serde_json::Value, IpcError> {
-        let discovered = self.discovery.scan(self.config().scan_timeout()).await;
-        let discovered: Vec<DiscoveredPeer> = discovered
+        let discovered: Vec<DiscoveredPeer> = self
+            .discovery
+            .snapshot_warm()
+            .await
             .into_iter()
             .filter(|d| d.last_seen.elapsed() < DISCOVERY_LIVE)
             .collect();
