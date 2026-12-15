@@ -23,13 +23,13 @@ Trust boundaries, threat model and accepted risks. Read [explicitly accepted ris
 
 ## One-way authorization
 
-`lanpf peer grant` on the exposing machine S authorizes consumer C. The directions are stored separately:
+`lanpf grant` on the exposing machine S authorizes consumer C. The directions are stored separately:
 
 - `may_connect`: S allows C to connect. Only a grant sets it.
 - `may_dial`: C may dial S. The grant responder on C stores S this way so it can pin S's key; this is not reciprocal access.
 
 ```
-S: lanpf peer grant C
+S: lanpf grant C
   S → C: FPG1 Hello(S identity, nonce, pubkey, cert)
   C → S: Challenge(C identity, nonce, pubkey, cert)
   S → C: Prove(signature over both identities, nonces and keys)
@@ -41,20 +41,20 @@ S: lanpf peer grant C
 - The transcript binds both UUIDs, both nonces and both public keys, signed by both Ed25519 keys. Nonces are 32 random bytes; the handshake times out after 10 seconds and requires protocol version 2.
 - With mDNS, the target's `pk` TXT value must match the handshake key. This blocks simple on-path key substitution but not a forged mDNS record. Manual addresses are trust-on-first-use; compare the printed fingerprint with `lanpf daemon status` on the other device if the LAN is not trusted.
 - A changed key (device reinstall) is rejected unless the grant uses `--force`; the old key is removed from the allow-list before the new one is added.
-- `peer revoke` clears `may_connect`, removes the key from the allow-list, cancels the session and deletes inbound references. The consumer's `may_dial` record stays and reports offline until a later grant.
+- `lanpf revoke` clears `may_connect`, removes the key from the allow-list, cancels the session and deletes inbound references. The consumer's `may_dial` record stays and reports offline until a later grant.
 
 ## Exposure enforcement
 
 - Exposure is machine-wide, not per device: every authorized device sees the same set.
 - An empty `agent.expose_ports` exposes every Native listening port; entries switch to whitelist mode; ranges are stored sorted and merged.
-- Whitelisted ports need not be listening; they are advertised and become reachable when a service binds them.
-- Enforcement is server-side: `RuleUpsert` for a non-exposed or non-listening target is rejected and not stored; a data stream for a non-exposed port is rejected before dialing; the agent port is always rejected.
+- Whitelisted ports need not be listening; they are advertised and become reachable when a service binds them. In all mode any non-agent target is accepted by a forwarding rule even before it listens.
+- Enforcement is server-side: `RuleUpsert` for the agent port or a non-exposed target is rejected with `RuleRejected`; a non-listening target inside the policy stores an internal inbound reference so the rule can activate later, while the data plane still checks for a Native listener before dialing. A data stream for a non-exposed port is rejected before dialing.
 - The agent port is never exposed, even inside a whitelist range; forwarding listeners are not Native inventory.
 - Hot reload keeps the previous whitelist when the new one is invalid.
 
 ## Target boundaries
 
-- Targets must be in the server's exposure view (all mode: currently listening; whitelist: may be non-listening).
+- Targets must pass the server's exposure policy: all mode allows any non-agent target port; whitelist mode allows only covered ports and ranges. Targets need not be listening when the rule is created, but a connection still requires a Native local listener.
 - Dial targets are chosen server-side: `127.0.0.1`, `::1`, then the address the port is bound to. Arbitrary `host:port` targets are rejected, so lanpf cannot be used as a jump host.
 
 ## Local IPC
@@ -65,12 +65,12 @@ S: lanpf peer grant C
 ## Listener exposure
 
 - The agent port (default `0.0.0.0:47811`) is the only LAN-facing listener; forwarding listeners are forced to `127.0.0.1`.
-- `local` and `remote` hide the agent port and forwarding listeners.
+- The agent port and forwarding listeners are never valid forwarding targets.
 - The daemon ignores `SIGPIPE`.
 
 ## Low ports
 
-- Linux/macOS: a user process cannot bind `<1024`; `forward add --listen 80` exits 7. Native low ports can still be exposed and used as forwarding targets.
+- Linux/macOS: a user process cannot bind `<1024`; `lanpf forward <peer> 8080:80` exits 7. Native low ports can still be exposed and used as forwarding targets.
 - Windows: a normal user can usually bind `<1024`.
 
 ## Explicitly accepted risks

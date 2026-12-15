@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 impl Daemon {
-    /// Bind an OS-assigned loopback port for `forward add --listen 0`.
+    /// Bind an OS-assigned loopback port for a port spec with local port 0.
     ///
     /// The OS never assigns a port that another socket currently holds, but a
     /// restored rule whose listener failed to bind can reserve a port in the
@@ -48,7 +48,7 @@ impl Daemon {
         }
         Err(ipc_err(
             ExitCode::ListenConflict,
-            "cannot find a free automatic loopback port; pass an explicit --listen <port>",
+            "cannot find a free automatic loopback port; pass an explicit local port (`PORT:LOCAL_PORT`)",
         ))
     }
 
@@ -77,9 +77,27 @@ impl Daemon {
             return Err(ipc_err(
                 ExitCode::TargetNotExposed,
                 format!(
-                    "port {target_port} is not exposed by {} [{}]; run `lanpf remote` to see exposed ports",
+                    "port {target_port} is not exposed by {} [{}]; check agent.expose_ports on that device",
                     self.display_peer(&peer),
                     lanpf_core::short_id(peer.device_id)
+                ),
+            ));
+        }
+        if let Some(existing) = self
+            .rules
+            .read()
+            .unwrap()
+            .values()
+            .find(|rule| rule.peer_id == peer.device_id && rule.target_port == target_port)
+            .cloned()
+        {
+            return Err(ipc_err(
+                ExitCode::ListenConflict,
+                format!(
+                    "a forwarding rule for {} [{}] target port {target_port} already exists on local port {}",
+                    self.display_peer(&peer),
+                    lanpf_core::short_id(peer.device_id),
+                    existing.listen_port
                 ),
             ));
         }
@@ -99,7 +117,7 @@ impl Daemon {
                 return Err(ipc_err(
                     ExitCode::ListenConflict,
                     format!(
-                        "127.0.0.1:{requested_port} is lanpf's own agent port; choose another --listen port"
+                        "127.0.0.1:{requested_port} is lanpf's own agent port; choose another local port"
                     ),
                 ));
             }
@@ -200,6 +218,52 @@ impl Daemon {
             forwards,
         })
         .map_err(internal)
+    }
+
+    pub async fn forward_remove_target_json(
+        self: &Arc<Self>,
+        peer_selector: String,
+        target_port: u16,
+        local_port: Option<u16>,
+    ) -> Result<serde_json::Value, IpcError> {
+        if target_port == 0 {
+            return Err(ipc_err(ExitCode::Usage, "target port must not be 0"));
+        }
+        let matches = self.dialable_matches(&peer_selector)?;
+        let peer = match matches.len() {
+            1 => matches.into_iter().next().expect("one match"),
+            n if n > 1 => return Err(self.ambiguous_error(&peer_selector, &matches)),
+            _ => {
+                return Err(ipc_err(
+                    ExitCode::DeviceNotFound,
+                    format!("no known server matches `{peer_selector}`"),
+                ))
+            }
+        };
+        let rule = self
+            .rules
+            .read()
+            .unwrap()
+            .values()
+            .find(|rule| {
+                rule.peer_id == peer.device_id
+                    && rule.target_port == target_port
+                    && local_port.is_none_or(|local| rule.listen_port == local)
+            })
+            .cloned();
+        let Some(rule) = rule else {
+            let display = self.display_peer(&peer);
+            let message = match local_port {
+                Some(local) => format!(
+                    "no forwarding rule matches {display} target port {target_port} and local port {local}"
+                ),
+                None => format!(
+                    "no forwarding rule matches {display} target port {target_port}"
+                ),
+            };
+            return Err(ipc_err(ExitCode::DeviceNotFound, message));
+        };
+        self.forward_remove_json(rule.listen_port).await
     }
 
     pub async fn forward_remove_json(

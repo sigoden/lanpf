@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-lanpf-core = { path = "../lanpf-core" }
 anyhow.workspace = true
 ed25519-dalek.workspace = true
 rand.workspace = true

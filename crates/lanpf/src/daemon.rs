@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use lanpf_core::error::ExitCode;
 use lanpf_core::ipc::*;
 use lanpf_core::peer::PeerAddr;
-use lanpf_core::protocol::{ControlMessage, ExposeMode, ExposedPort, ExposureView, RuleState};
+use lanpf_core::protocol::{ControlMessage, RuleState};
 use lanpf_core::{build_id, sanitize_device_name};
 use lanpf_crypto::Identity;
 use std::collections::{HashMap, HashSet};
@@ -33,11 +33,10 @@ const DISCOVERY_FRESH: Duration = Duration::from_secs(120);
 /// Shortest accepted UUID prefix.
 const UUID_PREFIX_MIN: usize = 4;
 
-/// Hint appended to an ambiguous-selector error. Servers a consumer knows do
-/// not appear in `peer list`, and only mDNS-visible devices appear in `scan`,
-/// so point at the two commands that actually print device IDs.
+/// Hint appended to an ambiguous-selector error. Point at the commands that
+/// actually print device IDs.
 pub(crate) const DISAMBIGUATE_HINT: &str =
-    "use the full device ID shown by `lanpf remote` / `lanpf peer list` to disambiguate";
+    "use the full device ID shown by `lanpf peers` / `lanpf ports` to disambiguate";
 
 pub struct RuleListener {
     pub cancel: CancellationToken,
@@ -65,7 +64,7 @@ pub struct Daemon {
     pub forward_ports: Arc<RwLock<HashSet<u16>>>,
     pub backoff: Mutex<HashMap<Uuid, Backoff>>,
     /// Peers whose next supervisor tick must dial regardless of the
-    /// dialer-election delay (set by `lanpf peer set-address`).
+    /// dialer-election delay (set by `lanpf set-address`).
     pub force_dial: Mutex<HashSet<Uuid>>,
     pub expose: Arc<ExposeManager>,
     pub shutdown: CancellationToken,
@@ -450,17 +449,21 @@ impl Daemon {
         let result = match request.cmd {
             Command::Ping => Ok(serde_json::json!({"pong": true})),
             Command::Status => self.status_json(),
-            Command::Local => self.local_json().await,
             Command::Scan { timeout_ms } => self.scan_json(timeout_ms).await,
-            Command::Remote { peer } => self.remote_json(peer).await,
             Command::ForwardAdd {
                 peer,
                 target_port,
                 listen,
             } => self.forward_add_json(peer, target_port, listen).await,
             Command::ForwardList => self.forward_list_json(),
-            Command::ForwardRemove { local_port } => self.forward_remove_json(local_port).await,
-            Command::Inbound => self.inbound_json().await,
+            Command::ForwardRemoveTarget {
+                peer,
+                target_port,
+                local_port,
+            } => {
+                self.forward_remove_target_json(peer, target_port, local_port)
+                    .await
+            }
             Command::PeerGrant { peers, force } => self.peer_grant_json(peers, force).await,
             Command::PeerRevoke { peers } => self.peer_revoke_json(peers).await,
             Command::PeerSetAddress { peer, address } => {
@@ -504,16 +507,6 @@ impl Daemon {
         .map_err(internal)
     }
 
-    async fn local_json(&self) -> Result<serde_json::Value, IpcError> {
-        self.inventory.refresh().await.map_err(internal)?;
-        let ports = self.inventory.native();
-        serde_json::to_value(LocalResult {
-            schema: lanpf_core::JSON_SCHEMA,
-            ports,
-        })
-        .map_err(internal)
-    }
-
     async fn scan_json(&self, timeout_ms: u64) -> Result<serde_json::Value, IpcError> {
         let timeout = if timeout_ms == 0 {
             self.config().scan_timeout()
@@ -552,151 +545,6 @@ impl Daemon {
         serde_json::to_value(ScanResult {
             schema: lanpf_core::JSON_SCHEMA,
             peers: scan_peers,
-        })
-        .map_err(internal)
-    }
-
-    async fn remote_json(
-        self: &Arc<Self>,
-        selector: Option<String>,
-    ) -> Result<serde_json::Value, IpcError> {
-        let mut peers = Vec::new();
-        let mut offline = Vec::new();
-        let mut offline_peers = Vec::new();
-        if let Some(selector) = selector {
-            let record = self.resolve_dialable_or_learn(&selector).await?;
-            let handle = self.ensure_online(&record).await?;
-            peers.push(self.remote_peer(&record, &handle));
-        } else {
-            for record in self.db.list_dialable().map_err(internal)? {
-                match self.sessions.get(record.device_id) {
-                    Some(handle) => peers.push(self.remote_peer(&record, &handle)),
-                    None => {
-                        let display = self.display_peer(&record);
-                        offline.push(display.clone());
-                        offline_peers.push(PeerRef {
-                            id: record.device_id,
-                            peer: display,
-                        });
-                    }
-                }
-            }
-            if peers.is_empty() {
-                let message = if offline.is_empty() {
-                    "no server has authorized this device yet; ask the exposing device to run `lanpf peer grant`, or connect to one directly with `lanpf remote <ip>`".to_string()
-                } else {
-                    let shown: Vec<String> = offline_peers
-                        .iter()
-                        .map(|peer| format!("{} [{}]", peer.peer, lanpf_core::short_id(peer.id)))
-                        .collect();
-                    format!("all known servers are offline: {}", shown.join(", "))
-                };
-                return Err(ipc_err(ExitCode::NotAuthorizedOrOffline, message));
-            }
-        }
-        serde_json::to_value(RemoteResult {
-            schema: lanpf_core::JSON_SCHEMA,
-            peers,
-            offline,
-            offline_peers,
-        })
-        .map_err(internal)
-    }
-
-    fn remote_peer(&self, record: &PeerRecord, handle: &Arc<session::SessionHandle>) -> RemotePeer {
-        let (address, port) = match self.current_peer_addr(record) {
-            Some(addr) => (addr.ip().to_string(), addr.port()),
-            None => (String::new(), lanpf_core::DEFAULT_AGENT_PORT),
-        };
-        let rules = self.rules.read().unwrap();
-        let view = handle.exposure();
-        // The session is registered before its first Inventory/Exposure
-        // messages are processed. Fall back to the raw inventory so a
-        // just-granted server is not rendered with zero ports.
-        let view = if handle.exposure_received() {
-            view
-        } else {
-            ExposureView {
-                mode: ExposeMode::All,
-                ports: handle
-                    .native_ports()
-                    .into_iter()
-                    .map(|p| ExposedPort {
-                        port: p.port,
-                        listening: true,
-                        bind: p.bind,
-                        process: p.process,
-                        user: p.user,
-                    })
-                    .collect(),
-                ranges: Vec::new(),
-            }
-        };
-        let ports = view
-            .ports
-            .into_iter()
-            .map(|p| {
-                let mut forwarded: Vec<u16> = rules
-                    .values()
-                    .filter(|r| r.peer_id == record.device_id && r.target_port == p.port)
-                    .map(|r| r.listen_port)
-                    .collect();
-                forwarded.sort_unstable();
-                RemotePort {
-                    port: p.port,
-                    listening: p.listening,
-                    bind: p.bind,
-                    process: p.process,
-                    user: p.user,
-                    forwarded,
-                }
-            })
-            .collect();
-        RemotePeer {
-            peer: self.display_peer(record),
-            id: record.device_id,
-            name: record.name.clone(),
-            address,
-            port,
-            online: true,
-            mode: view.mode,
-            ranges: view.ranges,
-            fingerprint: lanpf_crypto::fingerprint(&record.ed25519_pub),
-            ports,
-        }
-    }
-
-    async fn inbound_json(self: &Arc<Self>) -> Result<serde_json::Value, IpcError> {
-        self.inventory.refresh().await.map_err(internal)?;
-        let rows = self.db.list_inbound().map_err(internal)?;
-        let peers = self.db.list_trust().map_err(internal)?;
-        let mut inbound = Vec::new();
-        for row in rows {
-            // `inbound` is the live forwarding view: hide a reference while
-            // the target service is not actually listening.
-            if !self.inventory.is_native(row.target_port)
-                || !self.expose.is_exposed(row.target_port)
-            {
-                continue;
-            }
-            let peer = peers.iter().find(|p| p.device_id == row.peer_id);
-            let online = row.online && self.sessions.get(row.peer_id).is_some();
-            inbound.push(InboundInfo {
-                peer: peer
-                    .map(|p| self.display_peer(p))
-                    .unwrap_or_else(|| row.peer_id.to_string()),
-                id: row.peer_id,
-                my_port: row.target_port,
-                peer_listen: row.peer_listen_port,
-                since: row.first_seen_at,
-                last_seen: row.last_seen_at,
-                online,
-            });
-        }
-        inbound.sort_by_key(|i| (i.my_port, i.peer.clone()));
-        serde_json::to_value(InboundResult {
-            schema: lanpf_core::JSON_SCHEMA,
-            inbound,
         })
         .map_err(internal)
     }
@@ -1287,7 +1135,7 @@ pub fn low_port_error(port: u16) -> Option<IpcError> {
             return Some(ipc_err(
                 ExitCode::Permission,
                 format!(
-                    "cannot listen on port {port}: ports below 1024 require privileges; use `--listen <port>` with a port >= 1024"
+                    "cannot listen on port {port}: ports below 1024 require privileges; use a local port >= 1024"
                 ),
             ));
         }

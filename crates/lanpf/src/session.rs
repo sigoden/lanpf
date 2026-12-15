@@ -9,7 +9,7 @@ use futures::io::{AsyncRead, AsyncWrite};
 use lanpf_core::frame::{read_json, write_json};
 use lanpf_core::peer::PeerAddr;
 use lanpf_core::protocol::{
-    ControlMessage, DataHeader, ExposureView, PortInfo, PortRange, RuleState,
+    ControlMessage, DataHeader, ExposeMode, ExposureView, PortInfo, PortRange, RuleState,
 };
 use lanpf_core::{build_id, DATA_HEADER_LEN, GRANT_MAGIC, IDENTITY_MAGIC, PROTOCOL_VERSION};
 use lanpf_crypto::tls::ed25519_pubkey_from_cert;
@@ -746,26 +746,21 @@ impl Daemon {
             } => {
                 let _ = state;
                 let exposed = target_port != self.agent_port && self.expose.is_exposed(target_port);
-                let native = if self.inventory.is_native(target_port) {
-                    true
-                } else {
-                    self.inventory.refresh().await.is_ok() && self.inventory.is_native(target_port)
-                };
-                if !exposed || !native {
-                    let reason = if !exposed {
-                        format!("port {target_port} is not exposed by this device")
+                if !exposed {
+                    let reason = if target_port == self.agent_port {
+                        format!("port {target_port} is the agent port and is never exposed")
                     } else {
-                        format!("target port {target_port} is not listening")
+                        format!("port {target_port} is not exposed by this device")
                     };
                     handle
-                        .send(ControlMessage::RuleRejected {
-                            rule_id,
-                            reason: reason.clone(),
-                        })
+                        .send(ControlMessage::RuleRejected { rule_id, reason })
                         .await;
-                    let _ = reason;
                     return Ok(());
                 }
+                // Exposed targets need not be listening yet: keep the inbound
+                // reference so the rule can become active when the service
+                // starts. The data plane still checks Native listeners when a
+                // connection actually arrives.
                 let rec = inbound_record(
                     handle.peer_id,
                     rule_id,
@@ -1332,23 +1327,29 @@ where
     }
 }
 
-/// Used by `forward add` to validate a peer's exposure view. Whitelist
-/// entries count even while they are not listening.
+/// Used by `forward` to validate a peer's exposure policy. All mode allows
+/// any port; whitelist mode allows covered ports even while they are not
+/// listening. Callers reject the peer's agent port separately.
 pub fn peer_exposes_port(handle: &SessionHandle, port: u16) -> bool {
     let exposure = handle.exposure();
-    exposure.ports.iter().any(|p| p.port == port)
-        || exposure
-            .ranges
-            .binary_search_by(|r: &PortRange| {
-                if r.hi < port {
-                    std::cmp::Ordering::Less
-                } else if r.lo > port {
-                    std::cmp::Ordering::Greater
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            })
-            .is_ok()
+    match exposure.mode {
+        ExposeMode::All => true,
+        ExposeMode::Whitelist => {
+            exposure.ports.iter().any(|p| p.port == port)
+                || exposure
+                    .ranges
+                    .binary_search_by(|r: &PortRange| {
+                        if r.hi < port {
+                            std::cmp::Ordering::Less
+                        } else if r.lo > port {
+                            std::cmp::Ordering::Greater
+                        } else {
+                            std::cmp::Ordering::Equal
+                        }
+                    })
+                    .is_ok()
+        }
+    }
 }
 
 #[cfg(test)]

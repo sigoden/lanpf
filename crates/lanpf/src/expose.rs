@@ -61,8 +61,8 @@ impl ExposeManager {
 }
 
 impl Daemon {
-    /// The exposure view advertised to sessions and rendered by `remote` on
-    /// the consumer side.
+    /// The exposure view advertised to sessions and used by the consumer side
+    /// to validate forwarding rules.
     pub fn exposure_view(&self) -> ExposureView {
         let native = self.inventory.native();
         if self.expose.is_all() {
