@@ -77,7 +77,7 @@ S: lanpf grant C
 
 1. **No per-device port ACL.** Exposure is machine-wide; every authorized device sees the same ports.
 2. **No code-based MITM resistance.** Authorization relies on mDNS public keys and signed identity proofs; manual addresses are trust-on-first-use. A forged mDNS record or a wrong device selection can grant an attacker access.
-3. **Consumer-side server records persist.** Revoking on the exposing side is not pushed; the consumer keeps an offline `may_dial` record until a later grant and cannot access the host after revocation.
+3. **Consumer-side server records persist.** Revoking on the exposing side is not pushed; the consumer keeps an offline `may_dial` record until a later grant (hidden from `lanpf peers` while offline) and cannot access the host after revocation.
 4. **Any LAN device can send a grant to a consumer.** It is stored as a known server but does not authorize access to the consumer; only create forwards to servers you recognize.
 5. **User-level enumeration cannot attribute other users' processes.** The port is still listed, with owner `-`.
 6. **mDNS is cleartext.** Device name, UUID, protocol version, agent port and public key are broadcast; the port inventory is not.

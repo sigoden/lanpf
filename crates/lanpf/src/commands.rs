@@ -209,7 +209,7 @@ fn peer_rows(peers: &[PeerListEntry]) -> Vec<Vec<String>> {
                     p.address.clone()
                 },
                 p.port.to_string(),
-                p.direction.to_string(),
+                p.relation.to_string(),
                 if p.online { "online" } else { "offline" }.to_string(),
                 relative_time(p.since),
             ]
@@ -225,20 +225,16 @@ async fn peers(args: crate::cli::JsonArgs) -> Result<(), CliError> {
         return print_json(&result).map_err(CliError::internal);
     }
     if result.peers.is_empty() {
-        println!("no devices have an authorization relationship with this machine");
-        eprintln!("hint: use `lanpf grant` to authorize a device, or grant this machine from another device");
+        println!("no running lanpf instances or granted devices");
+        eprintln!(
+            "hint: start `lanpf serve` on another device, or use `lanpf grant` to authorize one"
+        );
         return Ok(());
     }
     let rows = peer_rows(&result.peers);
     print_table(
         &[
-            "ID",
-            "NAME",
-            "ADDRESS",
-            "PORT",
-            "DIRECTION",
-            "STATE",
-            "SINCE",
+            "ID", "NAME", "ADDRESS", "PORT", "RELATION", "STATE", "SINCE",
         ],
         &rows,
     );
@@ -587,21 +583,21 @@ mod tests {
     use uuid::Uuid;
 
     fn peer_entry(id: Uuid, name: &str, online: bool) -> PeerListEntry {
-        peer_entry_with_direction(id, name, online, PeerDirection::Inbound)
+        peer_entry_with_relation(id, name, online, PeerRelation::Granted)
     }
 
-    fn peer_entry_with_direction(
+    fn peer_entry_with_relation(
         id: Uuid,
         name: &str,
         online: bool,
-        direction: PeerDirection,
+        relation: PeerRelation,
     ) -> PeerListEntry {
         PeerListEntry {
             id,
             name: name.into(),
             address: "192.168.8.10".into(),
             port: 47811,
-            direction,
+            relation,
             online,
             since: 1,
             fingerprint: "00".repeat(32),
@@ -637,14 +633,14 @@ mod tests {
     }
 
     #[test]
-    fn peers_table_shows_direction() {
+    fn peers_table_shows_relation() {
         let rows = peer_rows(&[
-            peer_entry_with_direction(Uuid::from_u128(1), "alpha", true, PeerDirection::Inbound),
-            peer_entry_with_direction(Uuid::from_u128(2), "beta", true, PeerDirection::Outbound),
-            peer_entry_with_direction(Uuid::from_u128(3), "gamma", true, PeerDirection::Both),
+            peer_entry_with_relation(Uuid::from_u128(1), "alpha", true, PeerRelation::None),
+            peer_entry_with_relation(Uuid::from_u128(2), "beta", true, PeerRelation::Granted),
+            peer_entry_with_relation(Uuid::from_u128(3), "gamma", true, PeerRelation::GrantedBy),
         ]);
-        let directions: Vec<&str> = rows.iter().map(|r| r[4].as_str()).collect();
-        assert_eq!(directions, vec!["inbound", "outbound", "both"]);
+        let relations: Vec<&str> = rows.iter().map(|r| r[4].as_str()).collect();
+        assert_eq!(relations, vec!["none", "granted", "granted_by"]);
     }
 
     #[test]

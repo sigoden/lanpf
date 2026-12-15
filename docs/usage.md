@@ -6,7 +6,7 @@
 
 | Command | Description |
 |---|---|
-| `lanpf peers [--json]` | Devices with an authorization relationship in either direction, including offline entries |
+| `lanpf peers [--json]` | Running LAN instances and granted devices, including offline authorized ones |
 | `lanpf grant [PEER]... [--force] [--json]` | Authorize devices; without PEER, pick from an mDNS scan (text only) |
 | `lanpf revoke <PEER>... [--json]` | Revoke authorization and drop sessions |
 | `lanpf ports [--json]` | Local forwarding rules, including offline and broken states |
@@ -33,7 +33,7 @@ The machine that exposes a service is the **host**; the machine that uses it is 
 2. On the consumer, create a forward with `lanpf forward <host> <target_port>`; the consumer learns the host as a pinned server when it is granted or when you dial its address directly.
 
 - The grant uses a one-way `FPG1` handshake on the agent port: the host stores `may_connect`, the consumer stores the host as a known server (`may_dial`) for pinning and dialing. The consumer is not authorized to be accessed by the host.
-- `lanpf peers` shows devices with an authorization relationship in either direction, including offline devices. The `DIRECTION` column is `inbound` when this machine authorized the device (`may_connect`), `outbound` when the device authorized this machine (`may_dial`), and `both` when both grants exist; a device with both directions still appears once. The `STATE` column is `online` or `offline`; online devices are listed first.
+- `lanpf peers` merges a fresh mDNS scan with local trust records. `RELATION` is `none` for a running LAN instance with no grant relationship, `granted` when this machine authorized the device (`may_connect`), and `granted_by` when the device authorized this machine (`may_dial`). Offline `granted` devices remain listed and can be revoked; `granted_by` entries are listed only while the device is online (discovered on the LAN or connected by an active session), so stale consumer records do not linger. A device with both grants appears once as `granted`. The `STATE` column is `online` or `offline`; online devices are listed first. With mDNS disabled or blocked, only `granted` devices are shown unless a session is active.
 - `--force` replaces a stored key after a device reinstall; without it a key change exits 9.
 - `lanpf revoke` clears `may_connect`, removes the key from the TLS allow-list, drops the session and deletes inbound references. It works for offline devices by ID or name. The consumer's server record stays and reports offline until a later grant.
 - `lanpf grant --json` requires at least one PEER and returns `{schema, granted, failed}`; any failed item makes the command exit non-zero.
@@ -136,11 +136,11 @@ Every data command's `--json` prints one object with `schema: 2`; errors go to s
 ```json
 {
   "schema": 2,
-  "peers": [{"id": "5e6f7a8b-1c2d-4e3f-8a9b-0c1d2e3f4a5b", "name": "nix", "address": "192.168.8.10", "port": 47811, "direction": "inbound", "online": true, "since": 1762300000, "fingerprint": "..."}]
+  "peers": [{"id": "5e6f7a8b-1c2d-4e3f-8a9b-0c1d2e3f4a5b", "name": "nix", "address": "192.168.8.10", "port": 47811, "relation": "granted", "online": true, "since": 1762300000, "fingerprint": "..."}]
 }
 ```
 
-- `lanpf peers --json` includes offline devices with `online: false` and `direction` (`inbound`, `outbound` or `both`).
+- `lanpf peers --json` includes offline `granted` devices with `online: false` and `relation` (`none`, `granted` or `granted_by`). LAN-only entries have `since: 0` and an empty `fingerprint` when the mDNS record omits the key.
 - `lanpf ports --json` preserves each rule's `state` enum and `error` field.
 - `lanpf forward --json` and `lanpf unforward --json` return per-item results: success items include `ok: true` and the resulting rule (`local`, `peer`, `target`, `state`; `unforward` returns the removed `local`), failure items include `ok: false`, `code`, and `message`.
 - `lanpf grant --json` returns `{schema, granted, failed}` and exits non-zero when `failed` is non-empty.

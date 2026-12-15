@@ -30,6 +30,8 @@ use uuid::Uuid;
 
 /// A peer's mDNS result is trusted for display/dialing for this long.
 const DISCOVERY_FRESH: Duration = Duration::from_secs(120);
+/// A recently resolved/refreshed mDNS result counts as a running instance.
+pub(crate) const DISCOVERY_LIVE: Duration = Duration::from_secs(30);
 /// Shortest accepted UUID prefix.
 const UUID_PREFIX_MIN: usize = 4;
 
@@ -469,7 +471,7 @@ impl Daemon {
             Command::PeerSetAddress { peer, address } => {
                 self.peer_set_address_json(peer, address).await
             }
-            Command::PeerList => self.peer_list_json(),
+            Command::PeerList => self.peer_list_json().await,
             Command::DaemonStop => Ok(serde_json::json!({"stopped": true})),
         };
         match result {
@@ -522,8 +524,8 @@ impl Daemon {
                 let record = trusted.iter().find(|p| p.device_id == d.uuid);
                 let authorized = record.map(|p| p.may_connect).unwrap_or(false);
                 let known = record.map(|p| p.may_dial).unwrap_or(false);
-                let online = self.sessions.get(d.uuid).is_some()
-                    || d.last_seen.elapsed() < std::time::Duration::from_secs(30);
+                let online =
+                    self.sessions.get(d.uuid).is_some() || d.last_seen.elapsed() < DISCOVERY_LIVE;
                 let (address, port) = match d.best_addr() {
                     Some(addr) => (addr.ip().to_string(), addr.port()),
                     None => (String::new(), d.port),

@@ -50,7 +50,7 @@ pub enum Command {
     PeerRevoke {
         peers: Vec<String>,
     },
-    /// List devices with an authorization relationship in either direction.
+    /// List running LAN instances and devices this machine authorized.
     PeerList,
     /// Override the address used to reach a known device.
     PeerSetAddress {
@@ -307,39 +307,30 @@ pub struct PeerSetAddressResult {
     pub retrying: bool,
 }
 
-/// Which authorization direction a `lanpf peers` entry describes.
+/// Relationship between this machine and a `lanpf peers` entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PeerDirection {
-    /// This machine authorized the device to access this machine (`may_connect`).
+pub enum PeerRelation {
+    /// Running on the LAN with no stored grant relationship.
     #[default]
-    Inbound,
-    /// The device authorized this machine to access it (`may_dial`).
-    Outbound,
-    /// Both machines authorized each other.
-    Both,
+    None,
+    /// This machine authorized the device to access this machine (`may_connect`).
+    Granted,
+    /// The device authorized this machine (`may_dial`), shown only while online.
+    GrantedBy,
 }
 
-impl PeerDirection {
-    pub fn from_flags(may_connect: bool, may_dial: bool) -> Option<Self> {
-        match (may_connect, may_dial) {
-            (true, true) => Some(Self::Both),
-            (true, false) => Some(Self::Inbound),
-            (false, true) => Some(Self::Outbound),
-            (false, false) => None,
-        }
-    }
-
+impl PeerRelation {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Inbound => "inbound",
-            Self::Outbound => "outbound",
-            Self::Both => "both",
+            Self::None => "none",
+            Self::Granted => "granted",
+            Self::GrantedBy => "granted_by",
         }
     }
 }
 
-impl std::fmt::Display for PeerDirection {
+impl std::fmt::Display for PeerRelation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
@@ -352,12 +343,13 @@ pub struct PeerListEntry {
     pub name: String,
     pub address: String,
     pub port: u16,
-    /// Direction of the authorization relationship.
+    /// How this device relates to this machine.
     #[serde(default)]
-    pub direction: PeerDirection,
+    pub relation: PeerRelation,
     pub online: bool,
+    /// Pairing time for granted devices; `0` for LAN-only entries.
     pub since: i64,
-    /// SHA-256 of the device public key, hex encoded.
+    /// SHA-256 of the device public key, hex encoded; empty when unknown.
     pub fingerprint: String,
 }
 

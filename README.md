@@ -11,7 +11,7 @@
 - **Local loopback forwarding.** `lanpf forward <peer> 3000` opens `127.0.0.1:3000` on the machine running the command; `3000:8080` picks another local port and `3000:0` picks a free one.
 - **Create rules before the service starts.** A forwarding rule can target a port that is not listening yet; it stays `target_gone` and becomes `active` when the service comes up.
 - **Zero-config discovery.** `lanpf grant` without a selector finds devices over mDNS, so you do not have to know addresses or ports.
-- **Visible state.** `lanpf peers` lists authorization relationships in either direction (`inbound`, `outbound` or `both`) online first and marks offline ones; `lanpf ports` shows every rule as `active`, `peer_offline`, `target_gone` or `listen_error`.
+- **Visible state.** `lanpf peers` combines running LAN instances with granted devices and marks each as `none`, `granted` or `granted_by`; `lanpf ports` shows every rule as `active`, `peer_offline`, `target_gone` or `listen_error`.
 
 **Access control**
 
