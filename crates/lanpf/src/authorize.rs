@@ -943,43 +943,64 @@ impl Daemon {
         }
         let mut peers = Vec::new();
         for selector in &selectors {
-            let matches = self.allowed_matches(selector)?;
+            let matches: Vec<PeerRecord> = self
+                .trust_matches(selector)?
+                .into_iter()
+                .filter(|peer| peer.may_connect || peer.may_dial)
+                .collect();
             match matches.len() {
                 1 => peers.push(matches.into_iter().next().expect("one match")),
                 n if n > 1 => return Err(self.ambiguous_error(selector, &matches)),
                 _ => {
                     return Err(ipc_err(
                         ExitCode::DeviceNotFound,
-                        format!("no authorized device matches `{selector}`"),
+                        format!("no known device matches `{selector}`"),
                     ))
                 }
             }
         }
         let mut revoked = Vec::new();
         for peer in peers {
+            // Remove the rule rows before the peer row so the foreign-key
+            // cascade cannot leave live listeners behind. Sending RuleRemove
+            // also needs the session, so do it before cancelling the session.
+            let rule_ports: Vec<u16> = self
+                .rules
+                .read()
+                .unwrap()
+                .values()
+                .filter(|rule| rule.peer_id == peer.device_id)
+                .map(|rule| rule.listen_port)
+                .collect();
+            let mut removed_rules = 0;
+            for port in rule_ports {
+                self.remove_rule_internal(port).await?;
+                removed_rules += 1;
+            }
             if let Ok(key) = <[u8; 32]>::try_from(peer.ed25519_pub.as_slice()) {
                 self.remove_known_peer(&key);
             }
-            if let Some(handle) = self.sessions.get(peer.device_id) {
-                handle.cancel.cancel();
-            }
-            self.db
-                .clear_may_connect(peer.device_id)
-                .map_err(internal)?;
             self.db
                 .delete_inbound_for_peer(peer.device_id)
                 .map_err(internal)?;
-            if !peer.may_dial {
-                self.db.delete_peer(peer.device_id).map_err(internal)?;
+            self.db.delete_peer(peer.device_id).map_err(internal)?;
+            if let Some(handle) = self.sessions.get(peer.device_id) {
+                handle.cancel.cancel();
             }
             tracing::info!(
-                "revoked authorization for {} [{}]",
+                "revoked authorization for {} [{}]{}",
                 self.display_peer(&peer),
-                lanpf_core::short_id(peer.device_id)
+                lanpf_core::short_id(peer.device_id),
+                if removed_rules > 0 {
+                    format!(" and removed {removed_rules} forwarding rule(s)")
+                } else {
+                    String::new()
+                }
             );
             revoked.push(RevokedPeer {
                 peer: self.display_peer(&peer),
                 id: peer.device_id,
+                removed_rules,
             });
         }
         serde_json::to_value(PeerRevokeResult {

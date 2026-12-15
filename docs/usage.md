@@ -8,7 +8,7 @@
 |---|---|
 | `lanpf peers [--json]` | Devices with an authorization relationship in either direction, including offline entries |
 | `lanpf grant [PEER]... [--force] [--json]` | Authorize devices; without PEER, pick from an mDNS scan (text only) |
-| `lanpf revoke <PEER>... [--json]` | Revoke authorization and drop sessions |
+| `lanpf revoke <PEER>... [--json]` | Remove known devices, revoking authorization, dropping sessions and removing their forwarding rules |
 | `lanpf ports [--json]` | Local forwarding rules, including offline and broken states |
 | `lanpf forward <PEER> <PORT>[:<LOCAL_PORT>]... [--json]` | Create one or more forwarding rules |
 | `lanpf unforward <PEER> <PORT>[:<LOCAL_PORT>]... [--json]` | Remove one or more forwarding rules and close their listeners |
@@ -35,7 +35,7 @@ The machine that exposes a service is the **host**; the machine that uses it is 
 - The grant uses a one-way `FPG1` handshake on the agent port: the host stores `may_connect`, the consumer stores the host as a known server (`may_dial`) for pinning and dialing. The consumer is not authorized to be accessed by the host.
 - `lanpf peers` shows devices with an authorization relationship in either direction, including offline devices. The `DIRECTION` column is `inbound` when this machine authorized the device (`may_connect`), `outbound` when the device authorized this machine (`may_dial`), and `both` when both grants exist; a device with both directions still appears once. The `STATE` column is `online` or `offline`; online devices are listed first.
 - `--force` replaces a stored key after a device reinstall; without it a key change exits 9.
-- `lanpf revoke` clears `may_connect`, removes the key from the TLS allow-list, drops the session and deletes inbound references. It works for offline devices by ID or name. The consumer's server record stays and reports offline until a later grant.
+- `lanpf revoke` removes the device from `lanpf peers` regardless of direction (`inbound`, `outbound` or `both`): it clears both authorization flags, removes the key from the TLS allow-list, closes the device's forwarding listeners and deletes their rules, drops the session, deletes inbound references and deletes the peer record. It works for offline devices by ID or name. The other device is not notified; its own record stays until it is revoked there or granted again.
 - `lanpf grant --json` requires at least one PEER and returns `{schema, granted, failed}`; any failed item makes the command exit non-zero.
 
 ## Exposure
@@ -144,6 +144,7 @@ Every data command's `--json` prints one object with `schema: 2`; errors go to s
 - `lanpf ports --json` preserves each rule's `state` enum and `error` field.
 - `lanpf forward --json` and `lanpf unforward --json` return per-item results: success items include `ok: true` and the resulting rule (`local`, `peer`, `target`, `state`; `unforward` returns the removed `local`), failure items include `ok: false`, `code`, and `message`.
 - `lanpf grant --json` returns `{schema, granted, failed}` and exits non-zero when `failed` is non-empty.
+- `lanpf revoke --json` returns `{schema, revoked}`; each item includes `removed_rules`, the number of local forwarding rules deleted with the peer.
 - Peer-scoped entries carry `id` (full UUID; `ForwardInfo` calls it `peer_id`); `daemon status` carries this machine's `device_id` and `fingerprint`.
 
 ## Exit codes

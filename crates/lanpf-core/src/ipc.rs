@@ -282,6 +282,9 @@ pub struct RevokedPeer {
     /// `<name>@<address>` of the revoked device.
     pub peer: String,
     pub id: Uuid,
+    /// Local forwarding rules removed together with the peer record.
+    #[serde(default)]
+    pub removed_rules: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

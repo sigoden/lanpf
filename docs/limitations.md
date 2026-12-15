@@ -41,8 +41,8 @@
 - A session carries at most `agent.max_streams` streams (default 256, maximum 511), opens at most `agent.max_new_streams_per_sec` per direction per second (default 100), and closes a stream idle for 30 minutes. When the stream limit is reached, the least recently active stream that has been idle for at least two minutes is closed to make room.
 - One rule per `(peer, target_port)`; one rule per local listening port; `:0` as the local port lets the OS pick a free loopback port. `lanpf ports` includes `active`, `peer_offline`, `target_gone` and `listen_error` rules.
 - Both sides must allow inbound traffic on the agent port, or dialing fails in both directions.
-- Revoking does not notify the consumer; its known-server record stays and reports offline until a later grant.
-- A session is shared by both directions; revoking one direction drops it, and the other recovers on the next dial if still authorized.
+- Revoking does not notify the other device; its record stays until it revokes locally or is granted again.
+- A session is shared by both directions; revoking a peer drops the session and removes the peer's local forwarding rules. The other device can still dial on the next attempt if its own record remains authorized.
 
 ## Permissions and low ports
 

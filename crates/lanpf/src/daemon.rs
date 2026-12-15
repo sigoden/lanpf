@@ -679,14 +679,6 @@ impl Daemon {
             .collect())
     }
 
-    pub fn allowed_matches(&self, selector: &str) -> Result<Vec<PeerRecord>, IpcError> {
-        Ok(self
-            .trust_matches(selector)?
-            .into_iter()
-            .filter(|peer| peer.may_connect)
-            .collect())
-    }
-
     fn address_matches(
         &self,
         peer: &PeerRecord,

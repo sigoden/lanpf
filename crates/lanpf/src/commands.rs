@@ -185,6 +185,9 @@ async fn revoke(args: crate::cli::RevokeArgs) -> Result<(), CliError> {
     }
     for peer in &result.revoked {
         println!("revoked {} [{}]", peer.peer, short_id(peer.id));
+        if peer.removed_rules > 0 {
+            println!("removed {} forwarding rule(s)", peer.removed_rules);
+        }
     }
     Ok(())
 }

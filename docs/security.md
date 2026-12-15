@@ -41,7 +41,7 @@ S: lanpf grant C
 - The transcript binds both UUIDs, both nonces and both public keys, signed by both Ed25519 keys. Nonces are 32 random bytes; the handshake times out after 10 seconds and requires protocol version 2.
 - With mDNS, the target's `pk` TXT value must match the handshake key. This blocks simple on-path key substitution but not a forged mDNS record. Manual addresses are trust-on-first-use; compare the printed fingerprint with `lanpf daemon status` on the other device if the LAN is not trusted.
 - A changed key (device reinstall) is rejected unless the grant uses `--force`; the old key is removed from the allow-list before the new one is added.
-- `lanpf revoke` clears `may_connect`, removes the key from the allow-list, cancels the session and deletes inbound references. The consumer's `may_dial` record stays and reports offline until a later grant.
+- `lanpf revoke` removes the entire local peer record in either direction: it removes the key from the allow-list, cancels the session, deletes inbound references and forwarding rules, and deletes the row. It does not notify the other device, which keeps its own record until it revokes locally or is granted again.
 
 ## Exposure enforcement
 
@@ -77,7 +77,7 @@ S: lanpf grant C
 
 1. **No per-device port ACL.** Exposure is machine-wide; every authorized device sees the same ports.
 2. **No code-based MITM resistance.** Authorization relies on mDNS public keys and signed identity proofs; manual addresses are trust-on-first-use. A forged mDNS record or a wrong device selection can grant an attacker access.
-3. **Consumer-side server records persist.** Revoking on the exposing side is not pushed; the consumer keeps an offline `may_dial` record until a later grant and cannot access the host after revocation.
+3. **Consumer-side server records persist until revoked locally.** Revoking on the exposing side is not pushed; the consumer keeps an offline `may_dial` record until a later grant or a local `lanpf revoke` on the consumer, and cannot access the host after revocation.
 4. **Any LAN device can send a grant to a consumer.** It is stored as a known server but does not authorize access to the consumer; only create forwards to servers you recognize.
 5. **User-level enumeration cannot attribute other users' processes.** The port is still listed, with owner `-`.
 6. **mDNS is cleartext.** Device name, UUID, protocol version, agent port and public key are broadcast; the port inventory is not.

@@ -276,14 +276,6 @@ impl Db {
         Ok(())
     }
 
-    pub fn clear_may_connect(&self, device_id: Uuid) -> Result<()> {
-        self.lock().execute(
-            "UPDATE peer SET may_connect = 0 WHERE device_id = ?1",
-            params![device_id.to_string()],
-        )?;
-        Ok(())
-    }
-
     pub fn delete_peer(&self, device_id: Uuid) -> Result<()> {
         self.lock().execute(
             "DELETE FROM peer WHERE device_id = ?1",
@@ -692,10 +684,11 @@ mod tests {
 
         p.may_connect = true;
         db.upsert_peer(&p).unwrap();
-        db.clear_may_connect(p.device_id).unwrap();
-        assert!(db.list_allowed().unwrap().is_empty());
+        assert_eq!(db.list_allowed().unwrap().len(), 1);
         assert_eq!(db.list_dialable().unwrap().len(), 1);
         db.delete_peer(p.device_id).unwrap();
+        assert!(db.list_allowed().unwrap().is_empty());
+        assert!(db.list_dialable().unwrap().is_empty());
         assert!(db.list_trust().unwrap().is_empty());
     }
 

@@ -16,7 +16,7 @@ pub enum Commands {
     Peers(JsonArgs),
     /// Authorize one or more devices to access this machine, or pick from a scan.
     Grant(GrantArgs),
-    /// Revoke the authorization of one or more devices.
+    /// Remove one or more known devices, revoking authorization and dropping sessions.
     Revoke(RevokeArgs),
     /// List forwarding rules.
     Ports(JsonArgs),

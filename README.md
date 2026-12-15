@@ -17,7 +17,7 @@
 
 - **One-way authorization.** The machine that exposes a service authorizes the machine that may use it. No pairing code, no waiting screen, and no reciprocal access unless you grant it.
 - **Explicit exposure.** Share every listening port by default, or whitelist ports and ranges in `config.toml`. A whitelisted port can be shared before its service starts.
-- **Instant revocation.** `lanpf revoke` removes the key from the allow-list and drops the live session.
+- **Instant revocation.** `lanpf revoke` removes the device from `lanpf peers` in either direction, drops the live session and deletes its forwarding rules.
 
 **Trust and identity**
 

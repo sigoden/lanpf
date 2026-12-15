@@ -1636,6 +1636,76 @@ async fn revoke_drops_session_and_cleans_inbound() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoke_clears_outbound_record_and_forwarding_rules() {
+    let a = Node::start().await;
+    let b = Node::start().await;
+    let peer = pair(&a, &b).await;
+    a.wait_online(1).await;
+    let echo_port = start_echo_server();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let listen_port = free_port();
+    let _: ForwardAddResult = a
+        .call_ok(Command::ForwardAdd {
+            peer: peer.clone(),
+            target_port: echo_port,
+            listen: Some(listen_port),
+        })
+        .await;
+    b.wait_inbound(echo_port, listen_port, true).await;
+
+    let before: PeerListResult = a.call_ok(Command::PeerList).await;
+    assert_eq!(before.peers.len(), 1);
+    assert_eq!(before.peers[0].direction, PeerDirection::Outbound);
+
+    let output = a.cli(&["revoke", &peer]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("revoked"), "{stdout}");
+    assert!(stdout.contains("removed 1 forwarding rule(s)"), "{stdout}");
+
+    let peers: PeerListResult = a.call_ok(Command::PeerList).await;
+    assert!(peers.peers.is_empty(), "{:?}", peers.peers);
+    let forwards: ForwardListResult = a.call_ok(Command::ForwardList).await;
+    assert!(forwards.forwards.is_empty(), "{:?}", forwards.forwards);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        TcpStream::connect(("127.0.0.1", listen_port)).is_err(),
+        "listener should be closed after revoking the peer"
+    );
+    b.wait_inbound(echo_port, listen_port, false).await;
+    a.wait_offline().await;
+
+    let missing = a.cli(&["revoke", &peer]);
+    assert_eq!(missing.status.code(), Some(3), "{missing:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoke_both_removes_the_whole_peer_record() {
+    let a = Node::start().await;
+    let b = Node::start().await;
+    let peer = pair(&a, &b).await;
+    a.wait_online(1).await;
+
+    // Reverse grant makes a's existing outbound record mutual.
+    let granted: PeerGrantResult = a
+        .call_ok(Command::PeerGrant {
+            peers: vec![peer.clone()],
+            force: false,
+        })
+        .await;
+    assert!(granted.failed.is_empty(), "{:?}", granted.failed);
+    let both: PeerListResult = a.call_ok(Command::PeerList).await;
+    assert_eq!(both.peers.len(), 1);
+    assert_eq!(both.peers[0].direction, PeerDirection::Both);
+
+    let revoked: PeerRevokeResult = a.call_ok(Command::PeerRevoke { peers: vec![peer] }).await;
+    assert_eq!(revoked.revoked.len(), 1);
+    let peers: PeerListResult = a.call_ok(Command::PeerList).await;
+    assert!(peers.peers.is_empty(), "{:?}", peers.peers);
+    a.wait_offline().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn peers_and_ports_include_offline_devices() {
     let a = Node::start().await;
     let b = Node::start().await;

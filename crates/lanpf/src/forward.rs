@@ -270,6 +270,18 @@ impl Daemon {
         self: &Arc<Self>,
         local_port: u16,
     ) -> Result<serde_json::Value, IpcError> {
+        let rule = self.remove_rule_internal(local_port).await?;
+        serde_json::to_value(ForwardRemoveResult {
+            schema: lanpf_core::JSON_SCHEMA,
+            removed: rule.listen_port,
+        })
+        .map_err(internal)
+    }
+
+    pub(crate) async fn remove_rule_internal(
+        self: &Arc<Self>,
+        local_port: u16,
+    ) -> Result<RuleRecord, IpcError> {
         let rule = self
             .rules
             .read()
@@ -308,11 +320,7 @@ impl Daemon {
             "removed forwarding rule {local_port} -> {}",
             rule.target_port
         );
-        serde_json::to_value(ForwardRemoveResult {
-            schema: lanpf_core::JSON_SCHEMA,
-            removed: local_port,
-        })
-        .map_err(internal)
+        Ok(rule)
     }
 }
 
