@@ -284,6 +284,16 @@ impl Db {
         Ok(())
     }
 
+    /// Mirror the peer's authenticated `may_connect` statement into the local
+    /// `may_dial` flag.
+    pub fn set_may_dial(&self, device_id: Uuid, may_dial: bool) -> Result<()> {
+        self.lock().execute(
+            "UPDATE peer SET may_dial = ?2 WHERE device_id = ?1",
+            params![device_id.to_string(), may_dial as i64],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_peer(&self, device_id: Uuid) -> Result<()> {
         self.lock().execute(
             "DELETE FROM peer WHERE device_id = ?1",
@@ -692,6 +702,10 @@ mod tests {
 
         p.may_connect = true;
         db.upsert_peer(&p).unwrap();
+        db.set_may_dial(p.device_id, false).unwrap();
+        assert!(db.list_dialable().unwrap().is_empty());
+        db.set_may_dial(p.device_id, true).unwrap();
+        assert_eq!(db.list_dialable().unwrap().len(), 1);
         db.clear_may_connect(p.device_id).unwrap();
         assert!(db.list_allowed().unwrap().is_empty());
         assert_eq!(db.list_dialable().unwrap().len(), 1);

@@ -17,7 +17,7 @@
 - The target must be online to be granted (it must run `lanpf serve`).
 - The grant is one-way; authorize the other direction separately if needed.
 - IPv6 link-local addresses need a scope id (`fe80::1%eth0`), and the `%` form is not parsed; prefer IPv4 or global IPv6.
-- `lanpf peers` lists devices with an authorization relationship in either direction, marked `inbound`, `outbound` or `both`; offline entries are kept and marked `offline` (online entries sort first).
+- `lanpf peers` combines running mDNS instances with local trust records: `none` for LAN-only instances, `given` for devices this machine authorized (kept while offline), `received` for devices that authorized this machine (only shown while an authenticated session is active), and `mutual` when both grants exist and a session is active. Session hellos refresh `may_dial` from the peer's authenticated `may_connect`, so a one-sided revoke downgrades `mutual` even if the reverse grant reconnects the session. Discovered entries stay listed until mDNS withdraws them or their cache records expire. Persistent `may_dial` records without a session appear as `none` when the device is still discovered, or are hidden when offline.
 
 ## Exposure
 

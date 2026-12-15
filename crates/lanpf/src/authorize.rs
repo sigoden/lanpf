@@ -22,6 +22,7 @@ use lanpf_core::{
 };
 use lanpf_crypto::{fingerprint, grant_transcript, identity_transcript, verify_signature};
 use rand::RngCore;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -894,36 +895,19 @@ impl Daemon {
     // `lanpf peers` / `lanpf revoke` / `lanpf set-address`
     // ------------------------------------------------------------------
 
-    pub fn peer_list_json(&self) -> Result<serde_json::Value, IpcError> {
-        let mut peers: Vec<PeerListEntry> = self
-            .db
-            .list_trust()
-            .map_err(internal)?
-            .into_iter()
-            .filter_map(|record| {
-                let direction = PeerDirection::from_flags(record.may_connect, record.may_dial)?;
-                let (address, port) = match self.current_peer_addr(&record) {
-                    Some(addr) => (addr.ip().to_string(), addr.port()),
-                    None => (String::new(), lanpf_core::DEFAULT_AGENT_PORT),
-                };
-                Some(PeerListEntry {
-                    id: record.device_id,
-                    name: record.name,
-                    address,
-                    port,
-                    direction,
-                    online: self.sessions.get(record.device_id).is_some(),
-                    since: record.paired_at,
-                    fingerprint: fingerprint(&record.ed25519_pub),
-                })
-            })
-            .collect();
-        peers.sort_by(|a, b| {
-            a.name
-                .to_lowercase()
-                .cmp(&b.name.to_lowercase())
-                .then(a.id.cmp(&b.id))
-        });
+    pub async fn peer_list_json(&self) -> Result<serde_json::Value, IpcError> {
+        // The background discovery cache is authoritative: entries are removed
+        // on ServiceRemoved or TTL expiry, and `last_seen` only changes on
+        // occasional mDNS refresh events, so age-filtering here would hide live
+        // peers between refreshes.
+        let discovered = self.discovery.snapshot_warm().await;
+        let trusted = self.db.list_trust().map_err(internal)?;
+        let peers = build_peer_list(
+            trusted,
+            &discovered,
+            |id| self.sessions.get(id).is_some(),
+            |record| self.current_peer_addr(record),
+        );
         serde_json::to_value(PeerListResult {
             schema: lanpf_core::JSON_SCHEMA,
             peers,
@@ -988,6 +972,86 @@ impl Daemon {
         })
         .map_err(internal)
     }
+}
+
+fn build_peer_list(
+    trusted: Vec<PeerRecord>,
+    discovered: &[DiscoveredPeer],
+    is_online: impl Fn(Uuid) -> bool,
+    current_addr: impl Fn(&PeerRecord) -> Option<SocketAddr>,
+) -> Vec<PeerListEntry> {
+    let live: HashMap<Uuid, &DiscoveredPeer> =
+        discovered.iter().map(|peer| (peer.uuid, peer)).collect();
+    let mut seen = HashSet::new();
+    let mut peers = Vec::new();
+    for record in trusted {
+        if !record.may_connect && !record.may_dial {
+            continue;
+        }
+        let discovered_peer = live.get(&record.device_id).copied();
+        let online_session = is_online(record.device_id);
+        let online = online_session || discovered_peer.is_some();
+        let grant = match (record.may_connect, record.may_dial, online_session) {
+            (true, true, true) => PeerGrant::Mutual,
+            (true, _, _) => PeerGrant::Given,
+            (false, true, true) => PeerGrant::Received,
+            _ => {
+                // A stale may_dial record without an active session is not
+                // proof that the peer still authorizes this machine. If the
+                // device is still discovered it falls through as LAN-only
+                // `none`.
+                continue;
+            }
+        };
+        let (address, port) = if let Some(peer) = discovered_peer {
+            match peer.best_addr() {
+                Some(addr) => (addr.ip().to_string(), addr.port()),
+                None => (String::new(), peer.port),
+            }
+        } else {
+            match current_addr(&record) {
+                Some(addr) => (addr.ip().to_string(), addr.port()),
+                None => (String::new(), lanpf_core::DEFAULT_AGENT_PORT),
+            }
+        };
+        seen.insert(record.device_id);
+        peers.push(PeerListEntry {
+            id: record.device_id,
+            name: record.name,
+            address,
+            port,
+            grant,
+            online,
+            since: record.paired_at,
+            fingerprint: fingerprint(&record.ed25519_pub),
+        });
+    }
+    for peer in discovered {
+        if seen.contains(&peer.uuid) {
+            continue;
+        }
+        let (address, port) = match peer.best_addr() {
+            Some(addr) => (addr.ip().to_string(), addr.port()),
+            None => (String::new(), peer.port),
+        };
+        peers.push(PeerListEntry {
+            id: peer.uuid,
+            name: peer.name.clone(),
+            address,
+            port,
+            grant: PeerGrant::None,
+            online: true,
+            since: 0,
+            fingerprint: peer.pubkey.map(|pk| fingerprint(&pk)).unwrap_or_default(),
+        });
+    }
+    peers.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then(a.id.cmp(&b.id))
+    });
+    peers
 }
 
 async fn connect(addr: &str) -> Result<TcpStream, IpcError> {
@@ -1102,4 +1166,154 @@ async fn reject(stream: &mut TcpStream, reason: &str, code: ExitCode) {
         },
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn record(id: u128, name: &str, may_connect: bool, may_dial: bool) -> PeerRecord {
+        PeerRecord {
+            device_id: Uuid::from_u128(id),
+            name: name.into(),
+            ed25519_pub: vec![id as u8; 32],
+            cert_der: Vec::new(),
+            last_addr: Some(format!("192.168.8.{}:47811", id)),
+            paired_at: 100 + id as i64,
+            last_seen_at: None,
+            may_connect,
+            may_dial,
+        }
+    }
+
+    fn discovered(id: u128, name: &str, last_octet: u8) -> DiscoveredPeer {
+        let pk = [id as u8; 32];
+        DiscoveredPeer {
+            uuid: Uuid::from_u128(id),
+            name: name.into(),
+            addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 8, last_octet))],
+            port: 47999,
+            pubkey: Some(pk),
+            version: PROTOCOL_VERSION,
+            last_seen: Instant::now(),
+        }
+    }
+
+    fn list(
+        trusted: Vec<PeerRecord>,
+        discovered: &[DiscoveredPeer],
+        online: &[Uuid],
+    ) -> Vec<PeerListEntry> {
+        build_peer_list(
+            trusted,
+            discovered,
+            |id| online.contains(&id),
+            |record| {
+                record
+                    .last_addr
+                    .as_deref()
+                    .and_then(|raw| PeerAddr::parse(raw).ok())
+                    .and_then(|addr| addr.socket_addr())
+            },
+        )
+    }
+
+    #[test]
+    fn peers_merge_running_instances_and_grant_states() {
+        let given = record(1, "alpha", true, false);
+        let mutual = record(2, "beta", true, true);
+        let received = record(3, "gamma", false, true);
+        let stale_may_dial = record(4, "delta", false, true);
+        let discovered_only = Uuid::from_u128(5);
+        let live_beta = discovered(2, "beta-mdns", 22);
+        let live_gamma = discovered(3, "gamma-mdns", 33);
+        let live_unknown = discovered(5, "omega", 55);
+        let online_beta = mutual.device_id;
+        let online_gamma = received.device_id;
+
+        let peers = list(
+            vec![stale_may_dial, given, mutual, received],
+            &[live_beta, live_gamma, live_unknown],
+            &[online_beta, online_gamma],
+        );
+
+        assert_eq!(
+            peers
+                .iter()
+                .map(|peer| (peer.name.as_str(), peer.grant, peer.online))
+                .collect::<Vec<_>>(),
+            vec![
+                ("alpha", PeerGrant::Given, false),
+                ("beta", PeerGrant::Mutual, true),
+                ("gamma", PeerGrant::Received, true),
+                ("omega", PeerGrant::None, true),
+            ]
+        );
+
+        let alpha = peers.iter().find(|p| p.id == Uuid::from_u128(1)).unwrap();
+        assert_eq!(alpha.address, "192.168.8.1");
+        assert_eq!(alpha.since, 101);
+        assert_ne!(alpha.fingerprint, "");
+
+        let beta = peers.iter().find(|p| p.id == Uuid::from_u128(2)).unwrap();
+        assert_eq!(beta.address, "192.168.8.22");
+        assert_eq!(beta.port, 47999);
+        assert_eq!(beta.fingerprint, fingerprint(&[2u8; 32]));
+
+        let omega = peers.iter().find(|p| p.id == discovered_only).unwrap();
+        assert_eq!(omega.address, "192.168.8.55");
+        assert_eq!(omega.port, 47999);
+        assert_eq!(omega.since, 0);
+        assert_eq!(omega.fingerprint, fingerprint(&[5u8; 32]));
+    }
+
+    #[test]
+    fn peers_hide_offline_may_dial_records() {
+        let stale = record(7, "gone", false, true);
+        let peers = list(vec![stale], &[], &[]);
+        assert!(peers.is_empty(), "{peers:?}");
+    }
+
+    #[test]
+    fn peers_demote_disconnected_may_dial_to_lan_only() {
+        let stale = record(9, "former", false, true);
+        let live = discovered(9, "former-mdns", 9);
+        let peers = list(vec![stale], &[live], &[]);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].name, "former-mdns");
+        assert_eq!(peers[0].grant, PeerGrant::None);
+        assert!(peers[0].online);
+    }
+
+    #[test]
+    fn peers_keep_discovered_entries_between_mdns_refreshes() {
+        let mut old = discovered(10, "long-lived", 10);
+        old.last_seen = Instant::now() - Duration::from_secs(300);
+        let peers = list(vec![], &[old], &[]);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].id, Uuid::from_u128(10));
+        assert_eq!(peers[0].grant, PeerGrant::None);
+        assert!(peers[0].online);
+    }
+
+    #[test]
+    fn peers_keep_offline_given_devices() {
+        let given = record(8, "host", true, false);
+        let peers = list(vec![given], &[], &[]);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].grant, PeerGrant::Given);
+        assert!(!peers[0].online);
+        assert_eq!(peers[0].address, "192.168.8.8");
+    }
+
+    #[test]
+    fn peers_demote_disconnected_mutual_grant_to_given() {
+        let mutual = record(11, "mutual", true, true);
+        let live = discovered(11, "mutual-mdns", 11);
+        let peers = list(vec![mutual], &[live], &[]);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].grant, PeerGrant::Given);
+        assert!(peers[0].online);
+    }
 }

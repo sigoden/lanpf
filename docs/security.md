@@ -38,10 +38,11 @@ S: lanpf grant C
   both: Done; C's supervisor dials S
 ```
 
-- The transcript binds both UUIDs, both nonces and both public keys, signed by both Ed25519 keys. Nonces are 32 random bytes; the handshake times out after 10 seconds and requires protocol version 2.
+- The transcript binds both UUIDs, both nonces and both public keys, signed by both Ed25519 keys. Nonces are 32 random bytes; the handshake times out after 10 seconds and requires protocol version 3.
 - With mDNS, the target's `pk` TXT value must match the handshake key. This blocks simple on-path key substitution but not a forged mDNS record. Manual addresses are trust-on-first-use; compare the printed fingerprint with `lanpf daemon status` on the other device if the LAN is not trusted.
 - A changed key (device reinstall) is rejected unless the grant uses `--force`; the old key is removed from the allow-list before the new one is added.
-- `lanpf revoke` clears `may_connect`, removes the key from the allow-list, cancels the session and deletes inbound references. The consumer's `may_dial` record stays and reports offline until a later grant.
+- `lanpf revoke` clears `may_connect`, removes the key from the allow-list, cancels the session and deletes inbound references. The consumer's `may_dial` record stays locally, but without an active session it is no longer treated as `received` or `mutual` until a later grant.
+- Each session `Hello` carries the sender's current `may_connect` decision for the peer over the authenticated TLS channel. The receiver mirrors it into its local `may_dial` flag, so a one-sided revoke clears stale mutual state when the session reconnects through the reverse grant.
 
 ## Exposure enforcement
 
@@ -77,7 +78,7 @@ S: lanpf grant C
 
 1. **No per-device port ACL.** Exposure is machine-wide; every authorized device sees the same ports.
 2. **No code-based MITM resistance.** Authorization relies on mDNS public keys and signed identity proofs; manual addresses are trust-on-first-use. A forged mDNS record or a wrong device selection can grant an attacker access.
-3. **Consumer-side server records persist.** Revoking on the exposing side is not pushed; the consumer keeps an offline `may_dial` record until a later grant and cannot access the host after revocation.
+3. **Consumer-side server records persist.** Revoking on the exposing side is not pushed; the consumer keeps a `may_dial` record until a later grant, but `lanpf peers` only marks it `received` or `mutual` while an authenticated session is active and the consumer cannot access the host after revocation.
 4. **Any LAN device can send a grant to a consumer.** It is stored as a known server but does not authorize access to the consumer; only create forwards to servers you recognize.
 5. **User-level enumeration cannot attribute other users' processes.** The port is still listed, with owner `-`.
 6. **mDNS is cleartext.** Device name, UUID, protocol version, agent port and public key are broadcast; the port inventory is not.

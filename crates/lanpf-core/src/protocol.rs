@@ -204,6 +204,9 @@ pub enum ControlMessage {
         name: String,
         agent_port: u16,
         build: String,
+        /// Whether this machine currently authorizes the peer to connect
+        /// (`may_connect`). The receiver mirrors this into its `may_dial` flag.
+        may_connect: bool,
     },
     Inventory {
         seq: u64,
@@ -489,11 +492,12 @@ mod tests {
     fn control_message_round_trip() {
         let msgs = vec![
             ControlMessage::Hello {
-                version: 1,
+                version: crate::PROTOCOL_VERSION,
                 uuid: Uuid::new_v4(),
                 name: "box".into(),
                 agent_port: 47811,
                 build: "lanpf/0.1.0".into(),
+                may_connect: true,
             },
             ControlMessage::Inventory {
                 seq: 3,

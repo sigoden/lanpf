@@ -18,7 +18,7 @@ pub use peer::{
 
 /// Protocol version carried by `Hello`, the grant handshake and the
 /// exposure/inventory control messages.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Version of the `--json` output envelope (`schema` field).
 pub const JSON_SCHEMA: u32 = 2;

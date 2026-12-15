@@ -9,8 +9,8 @@
 | `lanpf-core` | Frame and IPC codecs, protocol messages, grant/exposure round-trips, peer selectors and display names |
 | `lanpf-crypto` | Identity persistence, Ed25519 signatures, transcripts, fingerprints, certificate parsing and key pinning |
 | `lanpf-inventory` | Port classification, native filtering, self-listener exclusion, macOS `netstat` parsing |
-| `lanpf` | Configuration, database trust directions, exposure policy, discovery TXT parsing, output helpers, port-spec parsing, table sorting and CLI utilities |
-| Loopback E2E | Two daemons, one-way grant, session establishment, exposure policy and non-listening targets, revocation and inbound cleanup, forwarding (100 MiB transfer, half-close, 100 concurrent streams, `:0` auto-port), duplicate-target rejection, batch forward/unforward semantics, offline `peers`/`ports` states, IPC privacy, exit codes, JSON, rule recovery, selectors and address updates |
+| `lanpf` | Configuration, database trust directions, peer-list merging, exposure policy, discovery TXT parsing, output helpers, port-spec parsing, table sorting and CLI utilities |
+| Loopback E2E | Two daemons, one-way and mutual grants, session establishment and grant-state refresh, exposure policy and non-listening targets, revocation and inbound cleanup, forwarding (100 MiB transfer, half-close, 100 concurrent streams, `:0` auto-port), duplicate-target rejection, batch forward/unforward semantics, offline `peers`/`ports` states including hidden offline `received` entries, IPC privacy, exit codes, JSON, rule recovery, selectors and address updates |
 
 ## Key commands
 
@@ -35,9 +35,9 @@ A macOS 15.5 (Apple silicon) machine and a Windows 11 VM were paired over a swit
 | Area | Result |
 |---|---|
 | Discovery | mDNS advertisement and browsing worked in both directions; interactive `lanpf grant` discovery reported name, UUID, port and key. Only the agent port was opened in the Windows firewall (no UDP 5353 rule). |
-| Authorization | `lanpf grant` by name and by address, text and JSON; `lanpf peers` showed online/offline states and authorization directions (`inbound`, `outbound`, `both`); fingerprints matched on both sides. Grant, revoke, hidden `lanpf set-address` and ambiguous-selector exit 2 were exercised. |
+| Authorization | `lanpf grant` by name and by address, text and JSON; `lanpf peers` showed online/offline states and grant relations across the LAN; fingerprints matched on both sides. Grant, revoke, hidden `lanpf set-address` and ambiguous-selector exit 2 were exercised. |
 | Exposure | Blanket mode accepted forwarding rules for arbitrary non-agent targets. A whitelist reloaded live within about 5 s and rejected listening and non-listening targets outside it with exit 8; in-range non-listening targets were accepted as `target_gone`. |
-| Forwarding | Single and batch rules in both directions, `PORT:0` auto-ports, JSON per-item results, duplicate `(peer, target)` rejection, `target_gone` rules that became `active` when the target started listening, 100 MiB transfers with matching SHA-256 (~9-10 s at 100 Mbit/s link speed) and 20 concurrent streams. A revoked peer left rules `peer_offline` and reset new connections; `lanpf ports` and `lanpf peers` included offline entries. |
+| Forwarding | Single and batch rules in both directions, `PORT:0` auto-ports, JSON per-item results, duplicate `(peer, target)` rejection, `target_gone` rules that became `active` when the target started listening, 100 MiB transfers with matching SHA-256 (~9-10 s at 100 Mbit/s link speed) and 20 concurrent streams. A revoked peer left rules `peer_offline` and reset new connections; `lanpf ports` included offline entries and `lanpf peers` kept authorized devices while offline. |
 | Lifecycle | Rules, identity, trust and whitelist survived daemon restarts. A second `serve` exited with "already running". Windows `daemon install` wrote the HKCU Run entry with `serve --hidden`; the macOS LaunchAgent plist was written and removed correctly and still warned that an SSH session cannot bootstrap it. |
 | Exit codes | 0, 2, 3, 4, 5, 7 and 8 verified on both platforms. Windows allows a local port below 1024; an occupied high port or duplicate target exits 5. |
 

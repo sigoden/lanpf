@@ -6,7 +6,7 @@
 
 | Command | Description |
 |---|---|
-| `lanpf peers [--json]` | Devices with an authorization relationship in either direction, including offline entries |
+| `lanpf peers [--json]` | Running LAN instances and granted devices, including offline authorized ones |
 | `lanpf grant [PEER]... [--force] [--json]` | Authorize devices; without PEER, pick from an mDNS scan (text only) |
 | `lanpf revoke <PEER>... [--json]` | Revoke authorization and drop sessions |
 | `lanpf ports [--json]` | Local forwarding rules, including offline and broken states |
@@ -33,9 +33,9 @@ The machine that exposes a service is the **host**; the machine that uses it is 
 2. On the consumer, create a forward with `lanpf forward <host> <target_port>`; the consumer learns the host as a pinned server when it is granted or when you dial its address directly.
 
 - The grant uses a one-way `FPG1` handshake on the agent port: the host stores `may_connect`, the consumer stores the host as a known server (`may_dial`) for pinning and dialing. The consumer is not authorized to be accessed by the host.
-- `lanpf peers` shows devices with an authorization relationship in either direction, including offline devices. The `DIRECTION` column is `inbound` when this machine authorized the device (`may_connect`), `outbound` when the device authorized this machine (`may_dial`), and `both` when both grants exist; a device with both directions still appears once. The `STATE` column is `online` or `offline`; online devices are listed first.
+- `lanpf peers` merges the background mDNS discovery cache with local trust records, so it returns immediately without waiting for a scan timeout (only a freshly started daemon waits up to 1 second for the first mDNS responses before an empty cache is reported). Discovered entries stay listed until mDNS withdraws them or their cache records expire. `GRANT` is `none` for a running LAN instance with no grant relationship, `given` when this machine authorized the device (`may_connect`), `received` when the device authorized this machine (`may_dial`) **and an authenticated session is active**, and `mutual` when both grants exist and a session is active. Each session `Hello` exchanges the peer's current `may_connect` decision and updates the local `may_dial` flag, so a one-sided revoke clears stale mutual state even when the reverse grant reconnects the session. A stale `may_dial` record without a session is shown as `none` if the device is still discovered on the LAN, or hidden if it is offline. Offline `given` devices remain listed and can be revoked. If a `mutual` session drops but this machine still has `may_connect`, the entry is shown as `given`. The `STATE` column is `online` or `offline`; online devices are listed first. With mDNS disabled or blocked, only `given` devices are shown unless a session is active.
 - `--force` replaces a stored key after a device reinstall; without it a key change exits 9.
-- `lanpf revoke` clears `may_connect`, removes the key from the TLS allow-list, drops the session and deletes inbound references. It works for offline devices by ID or name. The consumer's server record stays and reports offline until a later grant.
+- `lanpf revoke` clears `may_connect`, removes the key from the TLS allow-list, drops the session and deletes inbound references. It works for offline devices by ID or name. The consumer's `may_dial` record stays locally, but without an active session it is no longer shown as `received` or `mutual`.
 - `lanpf grant --json` requires at least one PEER and returns `{schema, granted, failed}`; any failed item makes the command exit non-zero.
 
 ## Exposure
@@ -136,11 +136,11 @@ Every data command's `--json` prints one object with `schema: 2`; errors go to s
 ```json
 {
   "schema": 2,
-  "peers": [{"id": "5e6f7a8b-1c2d-4e3f-8a9b-0c1d2e3f4a5b", "name": "nix", "address": "192.168.8.10", "port": 47811, "direction": "inbound", "online": true, "since": 1762300000, "fingerprint": "..."}]
+  "peers": [{"id": "5e6f7a8b-1c2d-4e3f-8a9b-0c1d2e3f4a5b", "name": "nix", "address": "192.168.8.10", "port": 47811, "grant": "given", "online": true, "since": 1762300000, "fingerprint": "..."}]
 }
 ```
 
-- `lanpf peers --json` includes offline devices with `online: false` and `direction` (`inbound`, `outbound` or `both`).
+- `lanpf peers --json` includes offline `given` devices with `online: false` and `grant` (`none`, `given`, `received` or `mutual`). LAN-only entries have `since: 0` and an empty `fingerprint` when the mDNS record omits the key.
 - `lanpf ports --json` preserves each rule's `state` enum and `error` field.
 - `lanpf forward --json` and `lanpf unforward --json` return per-item results: success items include `ok: true` and the resulting rule (`local`, `peer`, `target`, `state`; `unforward` returns the removed `local`), failure items include `ok: false`, `code`, and `message`.
 - `lanpf grant --json` returns `{schema, granted, failed}` and exits non-zero when `failed` is non-empty.
@@ -176,7 +176,7 @@ expose_ports = []
 
 [discovery]
 mdns = true
-scan_timeout_secs = 3
+scan_timeout_secs = 2
 
 [inventory]
 interval_ms = 2000
