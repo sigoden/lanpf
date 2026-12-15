@@ -45,7 +45,7 @@ cargo install --path crates/lanpf --locked
 
 ## First run and autostart
 
-Data commands auto-start the daemon on the local machine; `lanpf daemon start` and `lanpf daemon status` manage it explicitly. The other machine must already be running its own daemon for interactive `lanpf grant` discovery and grant handshakes to reach it. `lanpf serve` runs it in the foreground with logs on stderr.
+Data commands auto-start the daemon on the local machine; `lanpf daemon start`, `stop` and `status` manage it explicitly, and `lanpf serve` runs it in the foreground with logs on stderr. Discovery and grants need the other machine's daemon running as well; see [Authorization](usage.md#authorization-one-way).
 
 Login autostart is optional: `lanpf daemon install` registers it and `lanpf daemon uninstall` removes it.
 
@@ -55,15 +55,20 @@ Login autostart is optional: `lanpf daemon install` registers it and `lanpf daem
 | macOS | LaunchAgent `~/Library/LaunchAgents/com.lanpf.serve.plist` |
 | Windows | HKCU `...\CurrentVersion\Run\lanpf`, running `serve --hidden` |
 
-On macOS, `daemon install` from a plain SSH session may register the plist but activate it only at the next GUI login; run it from Terminal.app to activate immediately.
+On macOS, `daemon install` from a plain SSH session may register the plist but activate it only at the next GUI login; run it from Terminal.app to activate immediately. The Windows Run entry does not carry `LANPF_HOME`, so autostart always uses the default data directory.
 
 ## Firewall and ports
 
 - Allow inbound TCP on the agent port (default 47811); mDNS uses UDP 5353.
 - If mDNS is blocked, authorize manually with `lanpf grant <ip>[:port]`.
 - macOS may prompt to allow incoming connections and, on 15+, for "Local Network" access; Windows Firewall prompts on first listen (allow private networks).
-- A daemon started from SSH or login autostart cannot show that prompt. On a Public network profile Windows blocks inbound by default, so add the inbound TCP rule for 47811 (and UDP 5353 if you rely on discovery) yourself, for example `netsh advfirewall firewall add rule name="lanpf" dir=in action=allow protocol=TCP localport=47811` from an elevated prompt.
-- The agent port is `[agent] listen` in `config.toml`, default `0.0.0.0:47811`; restart after changing it. Forwarding listeners bind `127.0.0.1` only, so no firewall opening is needed.
+- A daemon started from SSH or login autostart cannot show that prompt. On a Public network profile Windows blocks inbound by default, so add the inbound TCP rule yourself (and UDP 5353 if you rely on discovery), for example from an elevated prompt:
+
+  ```sh
+  netsh advfirewall firewall add rule name="lanpf" dir=in action=allow protocol=TCP localport=47811
+  ```
+
+- The agent port is `[agent] listen` in `config.toml`, default `0.0.0.0:47811`; restart after changing it. Only this port needs an inbound rule.
 
 ## Logs and troubleshooting
 
@@ -76,12 +81,11 @@ RUST_LOG=debug lanpf serve
 | Symptom | Action |
 |---|---|
 | `daemon did not start within 5s` | Check the logs; verify the agent port is not in use |
-| `lanpf grant` exits 4 | Target not running `lanpf serve`, or agent port blocked |
-| `lanpf forward` exits 4 | Peer offline or not authorized; check agent port/firewall |
-| `lanpf forward` exits 5 | Local port in use, or duplicate `(peer, target)`; use `PORT:LOCAL_PORT` or `:0` |
-| `lanpf forward` exits 7 | Local port `<1024` without root; use a high local port |
-| `lanpf forward` exits 8 | Agent port or target outside `agent.expose_ports` |
+| `lanpf grant` or `lanpf forward` cannot reach the peer | Check the peer daemon and inbound agent-port firewall rules |
+| `lanpf forward` cannot bind locally | Check for an occupied or duplicate port, or a local port `<1024`; see [Forwarding](usage.md#forwarding) |
 | Port owner shows `-` | Process not visible to this user; the port still works |
+
+Exit code meanings are in [Exit codes](usage.md#exit-codes).
 
 ## Upgrade, backup and uninstall
 

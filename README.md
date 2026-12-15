@@ -6,28 +6,10 @@
 
 ## Features
 
-**Forwarding**
-
-- **Local loopback forwarding.** `lanpf forward <peer> 3000` opens `127.0.0.1:3000` on the machine running the command; `3000:8080` picks another local port and `3000:0` picks a free one.
-- **Create rules before the service starts.** A forwarding rule can target a port that is not listening yet; it stays `target_gone` and becomes `active` when the service comes up.
-- **Zero-config discovery.** `lanpf grant` without a selector finds devices over mDNS, so you do not have to know addresses or ports.
-- **Visible state.** `lanpf peers` combines running LAN instances with granted devices and marks each as `none`, `given`, `received` or `mutual`; `lanpf forwards` shows every rule as `active`, `peer_offline`, `target_gone` or `listen_error`.
-
-**Access control**
-
-- **One-way authorization.** The machine that exposes a service authorizes the machine that may use it. No pairing code, no waiting screen, and no reciprocal access unless you grant it.
-- **Explicit exposure.** Share every listening port by default, or whitelist ports and ranges in `config.toml`. A whitelisted port can be shared before its service starts.
-- **Instant revocation.** `lanpf revoke` removes the key from the allow-list and drops the live session.
-
-**Trust and identity**
-
-- **Safe by default.** Forwarded ports bind `127.0.0.1`, the agent port is the only LAN-facing listener, and sessions use TLS 1.3 with pinned Ed25519 keys.
-- **Identity survives network changes.** A stable UUID and pinned key follow a device across IP changes, with the hidden `lanpf set-address` when mDNS cannot be used.
-
-**Operations**
-
-- **One binary, no root.** Linux, macOS and Windows; runs as your user with no system service, and login autostart is optional.
-- **Scriptable and self-starting.** `--json` with `schema: 2` plus stable exit codes; data commands auto-start the local daemon.
+- **Use a LAN service as if it were local.** `lanpf forward nix 3000` makes `127.0.0.1:3000` on your machine reach port 3000 on `nix`; `3000:8080` uses another local port and `3000:0` picks a free one.
+- **Discover devices automatically.** `lanpf grant` finds other instances on the LAN, and `lanpf peers` shows which devices are available and which are authorized.
+- **One-way access, revocable at any time.** Authorize one machine to reach services on another without granting access in return; `lanpf revoke` cuts off existing access immediately.
+- **Runs anywhere, no root.** One binary for Linux, macOS and Windows, with optional login autostart.
 
 ## Install
 
@@ -58,7 +40,7 @@ lanpf daemon start    # background, run on both nix and mac-mini
 # lanpf serve         # foreground alternative, logs on stderr
 ```
 
-`lanpf daemon install` registers the daemon at login. Data commands auto-start it only on the machine you run them on, so starting `lanpf grant` on `nix` does not start anything on `mac-mini`; a device whose daemon is not running cannot be discovered or granted.
+`lanpf daemon install` registers it at login. Data commands only auto-start the daemon on the machine you run them on, so start it on both machines before granting.
 
 **2. On `nix`, authorize `mac-mini`.**
 
@@ -74,18 +56,11 @@ mac-mini@192.168.8.11 may now connect and forward exposed ports on this machine
 
 You can also pass selectors directly: `lanpf grant mac-mini@192.168.8.11`.
 
-If `mac-mini` is not listed, check that its daemon is running (`lanpf daemon status` on that machine) and that mDNS is not blocked; see [If mDNS discovery fails](#if-mdns-discovery-fails). `lanpf grant` also needs the other machine's daemon, because the grant handshake runs against its agent port.
+If `mac-mini` is not listed, check that its daemon is running (`lanpf daemon status` on that machine) and that mDNS is not blocked; see [If mDNS discovery fails](#if-mdns-discovery-fails).
 
-**3. Optionally restrict what it can reach.** Without a whitelist every listening port is exposed. Add one in `config.toml`:
+By default, authorized devices can reach every listening port on this machine. To limit that, see [Exposure](docs/usage.md#exposure).
 
-```toml
-[agent]
-expose_ports = ["3000", "3001", "8000-8100"]
-```
-
-The daemon picks up the whitelist within about 5 seconds. A whitelisted port may be defined before its service listens.
-
-**4. On `mac-mini`, forward a port.**
+**3. On `mac-mini`, forward a port.**
 
 ```sh
 $ lanpf forward nix 3000
@@ -112,7 +87,6 @@ Some firewalls, VPNs and Wi-Fi access points block mDNS. On `nix`, authorize `ma
 | [Usage and command reference](docs/usage.md) | Commands, selectors, exposure, forwarding, JSON, exit codes, configuration |
 | [Security model](docs/security.md) | Trust boundaries, authorization, exposure, transport, accepted risks |
 | [Known limitations](docs/limitations.md) | Platform behaviour and current gaps |
-| [Tests and verification](docs/verification.md) | Automated coverage and current verification status |
 
 ## License
 

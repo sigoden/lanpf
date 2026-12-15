@@ -33,24 +33,27 @@ The machine that exposes a service is the **host**; the machine that uses it is 
 2. On the consumer, create a forward with `lanpf forward <host> <target_port>`; the consumer learns the host as a pinned server when it is granted or when you dial its address directly.
 
 - The grant uses a one-way `FPG1` handshake on the agent port: the host stores `may_connect`, the consumer stores the host as a known server (`may_dial`) for pinning and dialing. The consumer is not authorized to be accessed by the host.
-- `lanpf peers` merges the background mDNS discovery cache with local trust records, so it returns immediately without waiting for a scan timeout (only a freshly started daemon waits up to 1 second for the first mDNS responses before an empty cache is reported). Discovered entries stay listed until mDNS withdraws them or their cache records expire. `GRANT` is `none` for a running LAN instance with no grant relationship, `given` when this machine authorized the device (`may_connect`), `received` when the device authorized this machine (`may_dial`) **and an authenticated session is active**, and `mutual` when both grants exist and a session is active. Each session `Hello` exchanges the peer's current `may_connect` decision and updates the local `may_dial` flag, so a one-sided revoke clears stale mutual state even when the reverse grant reconnects the session. A stale `may_dial` record without a session is shown as `none` if the device is still discovered on the LAN, or hidden if it is offline. Offline `given` devices remain listed and can be revoked. If a `mutual` session drops but this machine still has `may_connect`, the entry is shown as `given`. The `STATE` column is `online` or `offline`; online devices are listed first. With mDNS disabled or blocked, only `given` devices are shown unless a session is active.
+- `lanpf peers` merges the live mDNS cache with local trust records and returns without waiting for a scan timeout; a freshly started daemon waits up to 1 second for its first mDNS responses. Discovered entries remain until mDNS withdraws them or the cache expires.
+- `GRANT` is `none` for a running LAN instance with no grant relationship, `given` when this machine authorized the device (`may_connect`), `received` when the device authorized this machine (`may_dial`) **and an authenticated session is active**, and `mutual` when both grants exist and a session is active. `STATE` is `online` or `offline`, with online entries listed first.
+- Session `Hello` messages exchange each side's current `may_connect` decision and update the local `may_dial` flag, so a one-sided revoke clears stale mutual state even when the reverse grant reconnects the session. A stale `may_dial` record without a session appears as `none` while the device is discovered, or is hidden when offline.
+- Offline `given` devices remain listed and can be revoked. If a `mutual` session drops while this machine still has `may_connect`, the entry becomes `given`. With mDNS disabled or blocked, only `given` devices are listed unless a session is active.
 - `--force` replaces a stored key after a device reinstall; without it a key change exits 9.
-- `lanpf revoke` clears `may_connect`, removes the key from the TLS allow-list, drops the session and deletes inbound references. It works for offline devices by ID or name. The consumer's `may_dial` record stays locally, but without an active session it is no longer shown as `received` or `mutual`.
-- `lanpf grant --json` requires at least one PEER and returns `{schema, granted, failed}`; any failed item makes the command exit non-zero.
+- `lanpf revoke` clears `may_connect`, removes the key from the TLS allow-list, drops the session and deletes inbound references. It works for offline devices by ID or name. The consumer's `may_dial` record stays locally, but without an active session it is no longer shown as `received` or `mutual`. Sessions are shared by both directions: revoking one drops the session, and the other recovers on the next dial if still authorized.
 
 ## Exposure
 
-Exposure is machine-wide, configured by `agent.expose_ports` in `config.toml` (single ports and inclusive ranges). **all** (default, empty list) exposes every Native listening port and accepts forwarding rules for any target port except the agent port; **whitelist** (entries) exposes only covered ports:
+Exposure is machine-wide, configured by `agent.expose_ports` in `config.toml` (single ports and inclusive ranges). **all** (default, empty list) exposes every listening port and accepts forwarding rules for any target port except the agent port; **whitelist** (entries) exposes only covered ports:
 
 ```toml
 [agent]
 expose_ports = ["80", "443", "3000-4000", "8000-8100"]
 ```
 
+There is no command to browse another device's exposure; edit `agent.expose_ports` on that device.
+
 - The daemon applies `agent.expose_ports` changes within about 5 seconds and re-advertises the policy; an invalid entry fails startup or is ignored on hot reload.
-- Whitelisted ports need not be listening: a rule can be created in advance and starts as `target_gone` until a service binds the port. Ranges cover any port inside them whether or not it is listening. The agent port is never exposed, even inside a range; `lanpf forward` rejects it with exit 8. Forwarding listeners are never valid targets either.
-- The serving side still enforces exposure on `RuleUpsert` and on every data stream; a target outside the whitelist is rejected with exit 8 and existing inbound references are cleaned up when the whitelist shrinks.
-- When a rule targets a port that is not a Native listener, the data plane rejects connections until the service starts; new rules and existing rules then become active on the next inventory refresh.
+- Whitelisted ports need not be listening: a rule can be created in advance and starts as `target_gone` until a service binds the port. Ranges cover any port inside them whether or not it is listening.
+- The agent port is never exposed, even inside a range; `lanpf forward` rejects it with exit 8. Forwarding listeners are never valid targets either.
 
 ## Peer identifiers and selectors
 
@@ -91,9 +94,9 @@ created 52714 -> nix@192.168.8.10:5000 (active)
 created 8080 -> nix@192.168.8.10:8080 (active)
 ```
 
-- The target must be allowed by the peer's exposure policy: all mode accepts any non-agent port; whitelist mode accepts only covered ports. A target does not have to be listening when the rule is created: it starts as `target_gone` and becomes `active` once the service starts listening.
+- The target must be allowed by the peer's exposure policy. A target does not have to be listening when the rule is created: it starts as `target_gone` and becomes `active` once the service starts listening.
 - The same `(peer, target_port)` may have only one rule. A duplicate is rejected with exit 5 and names the existing local listen port.
-- Each spec is an independent item. A failure does not stop later specs; text mode prints successes to stdout and failures to stderr, and the command exits with the first failure's exit code. `--json` returns `{schema, results}` where each item has `ok`, success fields (`local`, `peer`, `target`, `state`) or failure fields (`code`, `message`).
+- Each spec is an independent item. A failure does not stop later specs; text mode prints successes to stdout and failures to stderr, and the command exits with the first failure's exit code. See [JSON output](#json-output) for per-item results.
 - The listen port is the rule ID. It is stored with the rule, so a restart rebinds the same port.
 
 ### Listing rules
@@ -114,16 +117,16 @@ LOCAL  PEER ID   PEER                   TARGET  STATE          SINCE  ERROR
 - `target_gone`: peer online but target port not listening (including pre-created rules);
 - `listen_error`: local loopback listener failed to bind.
 
-Default text order puts `active` rules first, then non-active states by priority, then local port. `--json` keeps the `ForwardInfo` fields (`local`, `peer`, `peer_id`, `target`, `state`, `since`, `error`) sorted by local port for existing scripts.
+Text order puts `active` rules first, then non-active states by priority, then local port; `--json` is sorted by local port.
 
 ### Removing rules
 
 `lanpf unforward <PEER> <PORT>[:<LOCAL_PORT>]...` matches rules by `peer_id + target_port`; when an explicit `LOCAL_PORT` is given, `listen_port` must match too.
 
-- The peer does not need to be online: selectors are resolved from the local database and known records without dialing. If an address changed, use a PEER ID/name or run the hidden `lanpf set-address` first.
+- The peer does not need to be online: selectors are resolved from the local database and known records without dialing. If an address changed, use a PEER ID/name or update the address first.
 - No matching rule exits 3 with the unmatched target/local ports.
 - Removal closes the listener, aborts its active connections, deletes the database row, and sends `RuleRemove` when the peer is online.
-- Batch semantics mirror `forward`: every spec is attempted, failures are reported per item, `--json` returns `{schema, results}`, and the exit code is the first failure's.
+- Batch semantics mirror `forward`: every spec is attempted, failures are reported per item, and the exit code is the first failure's.
 
 ### Updating an address
 
@@ -141,9 +144,9 @@ Every data command's `--json` prints one object with `schema: 2`; errors go to s
 ```
 
 - `lanpf peers --json` includes offline `given` devices with `online: false` and `grant` (`none`, `given`, `received` or `mutual`). LAN-only entries have `since: 0` and an empty `fingerprint` when the mDNS record omits the key.
-- `lanpf forwards --json` preserves each rule's `state` enum and `error` field.
-- `lanpf forward --json` and `lanpf unforward --json` return per-item results: success items include `ok: true` and the resulting rule (`local`, `peer`, `target`, `state`; `unforward` returns the removed `local`), failure items include `ok: false`, `code`, and `message`.
-- `lanpf grant --json` returns `{schema, granted, failed}` and exits non-zero when `failed` is non-empty.
+- `lanpf forwards --json` preserves each rule's `state` enum and `error` field in `ForwardInfo` (`local`, `peer`, `peer_id`, `target`, `state`, `since`, `error`).
+- `lanpf forward --json` and `lanpf unforward --json` return per-item `{schema, results}`: success items have `ok: true` and the resulting rule (`local`, `peer`, `target`, `state`; `unforward` returns the removed `local`), failure items have `ok: false`, `code` and `message`.
+- `lanpf grant --json` requires at least one PEER and returns `{schema, granted, failed}`; it exits non-zero when `failed` is non-empty.
 - Peer-scoped entries carry `id` (full UUID; `ForwardInfo` calls it `peer_id`); `daemon status` carries this machine's `device_id` and `fingerprint`.
 
 ## Exit codes
@@ -171,7 +174,7 @@ max_streams = 256
 max_new_streams_per_sec = 100
 idle_timeout_secs = 1800
 # Exposure whitelist: single ports and inclusive ranges ("3000-4000").
-# An empty list exposes every Native listening port.
+# An empty list exposes every listening port.
 expose_ports = []
 
 [discovery]
@@ -182,4 +185,4 @@ scan_timeout_secs = 2
 interval_ms = 2000
 ```
 
-`agent.max_streams` accepts 1-511: one yamux stream slot is reserved for the control stream. `agent.max_new_streams_per_sec` limits how many new streams a session opens per direction and defaults to 100. Both are read when a session is established.
+`agent.max_streams` accepts 1-511: one yamux stream slot is reserved for the control stream. `agent.max_new_streams_per_sec` limits how many new streams a session opens per direction and defaults to 100. Both are read when a session is established. Streams idle for 30 minutes are closed; when the stream limit is reached, the least recently active stream idle for at least two minutes is closed to make room. Changes to `agent.listen` and `discovery.mdns` need a daemon restart; other settings hot-reload within about 5 seconds.
