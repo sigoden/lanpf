@@ -1453,26 +1453,39 @@ async fn expose_whitelist_from_config_and_non_listening() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expose_range_covers_non_listening_ports() {
-    let mut lo = free_port();
-    while lo <= 1024 || lo >= 60_000 {
-        lo = free_port();
-    }
-    let hi = lo + 100;
-    let inside_listening = lo + 10;
-    let inside_not_listening = lo + 50;
-    let outside = loop {
-        let port = free_port();
-        if !(lo..=hi).contains(&port) {
-            break port;
+    // Bind both servers before deriving the range so their ports are
+    // guaranteed free rather than hoping fixed offsets are unused.
+    let (lo, hi, inside_listening, outside) = loop {
+        let inside_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let inside_listening = inside_listener.local_addr().unwrap().port();
+        let Some(lo) = inside_listening.checked_sub(10) else {
+            continue;
+        };
+        let hi = lo + 100;
+        if lo <= 1024 || hi >= 60_000 {
+            continue;
         }
+        let outside_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let outside = outside_listener.local_addr().unwrap().port();
+        if (lo..=hi).contains(&outside) {
+            continue;
+        }
+        spawn_echo_listener(inside_listener);
+        spawn_echo_listener(outside_listener);
+        break (lo, hi, inside_listening, outside);
     };
-    start_echo_server_on(inside_listening);
-    start_echo_server_on(outside);
     let a = Node::start().await;
     let b = Node::start_with_expose_ports(&[format!("{lo}-{hi}")]).await;
     let peer = grant(&a, &b).await;
     a.wait_online(1).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Pick a port inside the whitelist range that is free and not the host's
+    // agent port; it stays closed until the rule has been pre-created.
+    let inside_not_listening = (lo..=hi)
+        .filter(|&port| port != b.port && port != inside_listening)
+        .find(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok())
+        .expect("free port inside whitelist range");
 
     // The direct rule starts active and forwards end to end.
     let listen_direct = free_port();
