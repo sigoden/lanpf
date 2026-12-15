@@ -209,7 +209,7 @@ fn peer_rows(peers: &[PeerListEntry]) -> Vec<Vec<String>> {
                     p.address.clone()
                 },
                 p.port.to_string(),
-                p.relation.to_string(),
+                p.grant.to_string(),
                 if p.online { "online" } else { "offline" }.to_string(),
                 relative_time(p.since),
             ]
@@ -233,9 +233,7 @@ async fn peers(args: crate::cli::JsonArgs) -> Result<(), CliError> {
     }
     let rows = peer_rows(&result.peers);
     print_table(
-        &[
-            "ID", "NAME", "ADDRESS", "PORT", "RELATION", "STATE", "SINCE",
-        ],
+        &["ID", "NAME", "ADDRESS", "PORT", "GRANT", "STATE", "SINCE"],
         &rows,
     );
     Ok(())
@@ -583,21 +581,21 @@ mod tests {
     use uuid::Uuid;
 
     fn peer_entry(id: Uuid, name: &str, online: bool) -> PeerListEntry {
-        peer_entry_with_relation(id, name, online, PeerRelation::Granted)
+        peer_entry_with_grant(id, name, online, PeerGrant::Given)
     }
 
-    fn peer_entry_with_relation(
+    fn peer_entry_with_grant(
         id: Uuid,
         name: &str,
         online: bool,
-        relation: PeerRelation,
+        grant: PeerGrant,
     ) -> PeerListEntry {
         PeerListEntry {
             id,
             name: name.into(),
             address: "192.168.8.10".into(),
             port: 47811,
-            relation,
+            grant,
             online,
             since: 1,
             fingerprint: "00".repeat(32),
@@ -633,14 +631,15 @@ mod tests {
     }
 
     #[test]
-    fn peers_table_shows_relation() {
+    fn peers_table_shows_grant() {
         let rows = peer_rows(&[
-            peer_entry_with_relation(Uuid::from_u128(1), "alpha", true, PeerRelation::None),
-            peer_entry_with_relation(Uuid::from_u128(2), "beta", true, PeerRelation::Granted),
-            peer_entry_with_relation(Uuid::from_u128(3), "gamma", true, PeerRelation::GrantedBy),
+            peer_entry_with_grant(Uuid::from_u128(1), "alpha", true, PeerGrant::None),
+            peer_entry_with_grant(Uuid::from_u128(2), "beta", true, PeerGrant::Given),
+            peer_entry_with_grant(Uuid::from_u128(3), "gamma", true, PeerGrant::Received),
+            peer_entry_with_grant(Uuid::from_u128(4), "delta", true, PeerGrant::Mutual),
         ]);
-        let relations: Vec<&str> = rows.iter().map(|r| r[4].as_str()).collect();
-        assert_eq!(relations, vec!["none", "granted", "granted_by"]);
+        let grants: Vec<&str> = rows.iter().map(|r| r[4].as_str()).collect();
+        assert_eq!(grants, vec!["none", "given", "mutual", "received"]);
     }
 
     #[test]

@@ -307,31 +307,35 @@ pub struct PeerSetAddressResult {
     pub retrying: bool,
 }
 
-/// Relationship between this machine and a `lanpf peers` entry.
+/// Grant relationship between this machine and a `lanpf peers` entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PeerRelation {
+pub enum PeerGrant {
     /// Running on the LAN with no stored grant relationship.
     #[default]
     None,
-    /// This machine authorized the device to access this machine (`may_connect`).
-    Granted,
-    /// The device authorized this machine (`may_dial`), shown only while an
+    /// This machine granted the device access (`may_connect`).
+    Given,
+    /// The device granted this machine access (`may_dial`), shown only while an
     /// authenticated session is active.
-    GrantedBy,
+    Received,
+    /// Both machines granted each other access, shown while a session is
+    /// active.
+    Mutual,
 }
 
-impl PeerRelation {
+impl PeerGrant {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
-            Self::Granted => "granted",
-            Self::GrantedBy => "granted_by",
+            Self::Given => "given",
+            Self::Received => "received",
+            Self::Mutual => "mutual",
         }
     }
 }
 
-impl std::fmt::Display for PeerRelation {
+impl std::fmt::Display for PeerGrant {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
@@ -344,9 +348,9 @@ pub struct PeerListEntry {
     pub name: String,
     pub address: String,
     pub port: u16,
-    /// How this device relates to this machine.
+    /// Grant relationship between this device and this machine.
     #[serde(default)]
-    pub relation: PeerRelation,
+    pub grant: PeerGrant,
     pub online: bool,
     /// Pairing time for granted devices; `0` for LAN-only entries.
     pub since: i64,

@@ -1078,41 +1078,42 @@ async fn peer_list_and_selector_forms() {
     let _ = pair(&a, &b).await;
     a.wait_online(1).await;
 
-    // Authorization is one-way: the host marks the device `granted`, and the
-    // consumer sees it as `granted_by` only while it is online.
+    // Authorization is one-way: the host marks the device `given`, and the
+    // consumer sees it as `received` only while it is online.
     let allowed: PeerListResult = b.call_ok(Command::PeerList).await;
     assert_eq!(allowed.peers.len(), 1);
     assert_eq!(allowed.peers[0].port, a.port);
-    assert_eq!(allowed.peers[0].relation, PeerRelation::Granted);
+    assert_eq!(allowed.peers[0].grant, PeerGrant::Given);
     assert!(allowed.peers[0].online);
     let consumer: PeerListResult = a.call_ok(Command::PeerList).await;
     assert_eq!(consumer.peers.len(), 1);
     assert_eq!(consumer.peers[0].id, b.device_id().await);
-    assert_eq!(consumer.peers[0].relation, PeerRelation::GrantedBy);
+    assert_eq!(consumer.peers[0].grant, PeerGrant::Received);
 
     let text = b.cli(&["peers"]);
     assert!(text.status.success(), "{text:?}");
     let stdout = String::from_utf8_lossy(&text.stdout);
     assert!(stdout.contains("ID"), "{stdout}");
-    assert!(stdout.contains("RELATION"), "{stdout}");
+    assert!(stdout.contains("GRANT"), "{stdout}");
     assert!(!stdout.contains("DIRECTION"), "{stdout}");
     assert!(
         stdout.contains(&a.device_id().await.to_string()),
         "{stdout}"
     );
-    assert!(stdout.contains("granted"), "{stdout}");
+    assert!(stdout.contains("given"), "{stdout}");
     assert!(stdout.contains("online"), "{stdout}");
 
     let consumer_text = a.cli(&["peers"]);
     assert!(consumer_text.status.success(), "{consumer_text:?}");
     let consumer_stdout = String::from_utf8_lossy(&consumer_text.stdout);
-    assert!(consumer_stdout.contains("granted_by"), "{consumer_stdout}");
+    assert!(consumer_stdout.contains("received"), "{consumer_stdout}");
 
     let consumer_json = a.cli(&["peers", "--json"]);
     assert!(consumer_json.status.success(), "{consumer_json:?}");
     let consumer_value: serde_json::Value =
         serde_json::from_slice(&consumer_json.stdout).expect("valid json");
-    assert_eq!(consumer_value["peers"][0]["relation"], "granted_by");
+    assert_eq!(consumer_value["peers"][0]["grant"], "received");
+    assert!(consumer_value["peers"][0].get("relation").is_none());
     assert!(consumer_value["peers"][0].get("direction").is_none());
 
     let echo_port = start_echo_server();
@@ -1258,11 +1259,11 @@ async fn grant_is_one_way() {
     let host_view: PeerListResult = b.call_ok(Command::PeerList).await;
     assert_eq!(host_view.peers.len(), 1);
     assert_eq!(host_view.peers[0].port, a.port);
-    assert_eq!(host_view.peers[0].relation, PeerRelation::Granted);
+    assert_eq!(host_view.peers[0].grant, PeerGrant::Given);
     let consumer_view: PeerListResult = a.call_ok(Command::PeerList).await;
     assert_eq!(consumer_view.peers.len(), 1);
     assert_eq!(consumer_view.peers[0].port, b.port);
-    assert_eq!(consumer_view.peers[0].relation, PeerRelation::GrantedBy);
+    assert_eq!(consumer_view.peers[0].grant, PeerGrant::Received);
 
     let echo_port = start_echo_server();
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1280,20 +1281,88 @@ async fn grant_is_one_way() {
         b"consumer to host".to_vec()
     );
 
-    // Authorizing the reverse direction collapses into one `granted` row per side.
+    // Authorizing the reverse direction collapses into one `mutual` row per side.
     let _ = pair(&b, &a).await;
     b.wait_online(1).await;
     let host_view: PeerListResult = b.call_ok(Command::PeerList).await;
     assert_eq!(host_view.peers.len(), 1);
-    assert_eq!(host_view.peers[0].relation, PeerRelation::Granted);
+    assert_eq!(host_view.peers[0].grant, PeerGrant::Mutual);
     let consumer_view: PeerListResult = a.call_ok(Command::PeerList).await;
     assert_eq!(consumer_view.peers.len(), 1);
-    assert_eq!(consumer_view.peers[0].relation, PeerRelation::Granted);
+    assert_eq!(consumer_view.peers[0].grant, PeerGrant::Mutual);
     let text = a.cli(&["peers"]);
     assert!(text.status.success(), "{text:?}");
     let stdout = String::from_utf8_lossy(&text.stdout);
-    assert!(stdout.contains("granted"), "{stdout}");
-    assert!(!stdout.contains("granted_by"), "{stdout}");
+    assert!(stdout.contains("mutual"), "{stdout}");
+    assert!(!stdout.contains("received"), "{stdout}");
+    let json = a.cli(&["peers", "--json"]);
+    assert!(json.status.success(), "{json:?}");
+    let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["peers"][0]["grant"], "mutual");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoking_one_side_of_mutual_grant_downgrades_relation() {
+    let a = Node::start().await;
+    let b = Node::start().await;
+    let _ = pair(&a, &b).await;
+    a.wait_online(1).await;
+    let _ = pair(&b, &a).await;
+    b.wait_online(1).await;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let a_view: PeerListResult = a.call_ok(Command::PeerList).await;
+        let b_view: PeerListResult = b.call_ok(Command::PeerList).await;
+        if a_view
+            .peers
+            .first()
+            .is_some_and(|p| p.grant == PeerGrant::Mutual)
+            && b_view
+                .peers
+                .first()
+                .is_some_and(|p| p.grant == PeerGrant::Mutual)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "mutual grant not visible: a={a_view:?} b={b_view:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // B revokes A's access to B; A still authorizes B, so the session
+    // reconnects through the reverse grant. B's hello must clear A's stale
+    // may_dial instead of leaving it as `mutual`.
+    let revoked: PeerRevokeResult = b
+        .call_ok(Command::PeerRevoke {
+            peers: vec![format!("127.0.0.1:{}", a.port)],
+        })
+        .await;
+    assert_eq!(revoked.revoked.len(), 1);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let a_view: PeerListResult = a.call_ok(Command::PeerList).await;
+        let b_view: PeerListResult = b.call_ok(Command::PeerList).await;
+        if a_view
+            .peers
+            .first()
+            .is_some_and(|p| p.grant == PeerGrant::Given)
+            && b_view
+                .peers
+                .first()
+                .is_some_and(|p| p.grant == PeerGrant::Received)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "mutual grant did not downgrade: a={a_view:?} b={b_view:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1616,7 +1685,7 @@ async fn revoke_drops_session_and_cleans_inbound() {
     );
     let consumer_view: PeerListResult = a.call_ok(Command::PeerList).await;
     assert_eq!(consumer_view.peers.len(), 1);
-    assert_eq!(consumer_view.peers[0].relation, PeerRelation::GrantedBy);
+    assert_eq!(consumer_view.peers[0].grant, PeerGrant::Received);
 
     let revoked: PeerRevokeResult = b
         .call_ok(Command::PeerRevoke {
@@ -1633,7 +1702,7 @@ async fn revoke_drops_session_and_cleans_inbound() {
         consumer_view
             .peers
             .iter()
-            .all(|peer| peer.relation != PeerRelation::GrantedBy),
+            .all(|peer| peer.grant != PeerGrant::Received),
         "{consumer_view:?}"
     );
 
@@ -1659,7 +1728,7 @@ async fn peers_and_ports_include_offline_devices() {
     let online: PeerListResult = b.call_ok(Command::PeerList).await;
     assert_eq!(online.peers.len(), 1);
     assert!(online.peers[0].online);
-    assert_eq!(online.peers[0].relation, PeerRelation::Granted);
+    assert_eq!(online.peers[0].grant, PeerGrant::Given);
     let a_id = a.device_id().await;
     let text = b.cli(&["peers"]);
     assert!(text.status.success(), "{text:?}");
@@ -1686,7 +1755,8 @@ async fn peers_and_ports_include_offline_devices() {
     assert_eq!(value["schema"], 2);
     assert_eq!(value["peers"][0]["online"], false);
     assert_eq!(value["peers"][0]["id"], a_id.to_string());
-    assert_eq!(value["peers"][0]["relation"], "granted");
+    assert_eq!(value["peers"][0]["grant"], "given");
+    assert!(value["peers"][0].get("relation").is_none());
     assert!(value["peers"][0].get("direction").is_none());
 }
 
@@ -1700,7 +1770,7 @@ async fn peers_hide_offline_may_dial_records() {
     // The active session proves the host is running even with mDNS disabled.
     let running: PeerListResult = consumer.call_ok(Command::PeerList).await;
     assert_eq!(running.peers.len(), 1);
-    assert_eq!(running.peers[0].relation, PeerRelation::GrantedBy);
+    assert_eq!(running.peers[0].grant, PeerGrant::Received);
     assert!(running.peers[0].online);
 
     let host_id = host.device_id().await;

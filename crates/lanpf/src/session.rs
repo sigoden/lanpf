@@ -501,6 +501,7 @@ impl Daemon {
             name: self.device_name.clone(),
             agent_port: self.agent_port,
             build: build_id(),
+            may_connect: peer.may_connect,
         };
         write_json(&mut write_half, &hello)
             .await
@@ -510,16 +511,18 @@ impl Daemon {
                 .await
                 .context("timed out waiting for session hello")?
                 .context("read session hello")?;
-        let (peer_uuid, peer_version, peer_agent_port, peer_name) = match peer_hello {
-            ControlMessage::Hello {
-                version,
-                uuid,
-                name,
-                agent_port,
-                ..
-            } => (uuid, version, agent_port, name),
-            other => bail!("unexpected first control message: {other:?}"),
-        };
+        let (peer_uuid, peer_version, peer_agent_port, peer_name, peer_may_connect) =
+            match peer_hello {
+                ControlMessage::Hello {
+                    version,
+                    uuid,
+                    name,
+                    agent_port,
+                    may_connect,
+                    ..
+                } => (uuid, version, agent_port, name, may_connect),
+                other => bail!("unexpected first control message: {other:?}"),
+            };
         if peer_uuid != peer_id {
             bail!("session identity mismatch: TLS peer {peer_id}, hello {peer_uuid}");
         }
@@ -527,6 +530,17 @@ impl Daemon {
             bail!(
                 "protocol version mismatch: peer speaks v{peer_version}, this build speaks v{PROTOCOL_VERSION}; upgrade both devices"
             );
+        }
+
+        // The peer authenticated its current grant decision in this hello.
+        // Mirror it so a stale `may_dial` cannot survive a one-sided revoke
+        // when the session reconnects through the reverse grant.
+        if peer.may_dial != peer_may_connect {
+            if let Err(err) = self.db.set_may_dial(peer.device_id, peer_may_connect) {
+                tracing::warn!("cannot update peer may_dial flag: {err:#}");
+            } else {
+                peer.may_dial = peer_may_connect;
+            }
         }
 
         // The remote hostname is part of the peer's authenticated hello; keep

@@ -10,7 +10,7 @@
 | `lanpf-crypto` | Identity persistence, Ed25519 signatures, transcripts, fingerprints, certificate parsing and key pinning |
 | `lanpf-inventory` | Port classification, native filtering, self-listener exclusion, macOS `netstat` parsing |
 | `lanpf` | Configuration, database trust directions, peer-list merging, exposure policy, discovery TXT parsing, output helpers, port-spec parsing, table sorting and CLI utilities |
-| Loopback E2E | Two daemons, one-way grant, session establishment, exposure policy and non-listening targets, revocation and inbound cleanup, forwarding (100 MiB transfer, half-close, 100 concurrent streams, `:0` auto-port), duplicate-target rejection, batch forward/unforward semantics, offline `peers`/`ports` states including hidden offline `granted_by` entries, IPC privacy, exit codes, JSON, rule recovery, selectors and address updates |
+| Loopback E2E | Two daemons, one-way and mutual grants, session establishment and grant-state refresh, exposure policy and non-listening targets, revocation and inbound cleanup, forwarding (100 MiB transfer, half-close, 100 concurrent streams, `:0` auto-port), duplicate-target rejection, batch forward/unforward semantics, offline `peers`/`ports` states including hidden offline `received` entries, IPC privacy, exit codes, JSON, rule recovery, selectors and address updates |
 
 ## Key commands
 

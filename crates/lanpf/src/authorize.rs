@@ -991,15 +991,17 @@ fn build_peer_list(
         let discovered_peer = live.get(&record.device_id).copied();
         let online_session = is_online(record.device_id);
         let online = online_session || discovered_peer.is_some();
-        let relation = if record.may_connect {
-            PeerRelation::Granted
-        } else if online_session {
-            PeerRelation::GrantedBy
-        } else {
-            // A stale may_dial record without an active session is not proof
-            // that the peer still authorizes this machine. If the device is
-            // still discovered it falls through as a LAN-only `none` entry.
-            continue;
+        let grant = match (record.may_connect, record.may_dial, online_session) {
+            (true, true, true) => PeerGrant::Mutual,
+            (true, _, _) => PeerGrant::Given,
+            (false, true, true) => PeerGrant::Received,
+            _ => {
+                // A stale may_dial record without an active session is not
+                // proof that the peer still authorizes this machine. If the
+                // device is still discovered it falls through as LAN-only
+                // `none`.
+                continue;
+            }
         };
         let (address, port) = if let Some(peer) = discovered_peer {
             match peer.best_addr() {
@@ -1018,7 +1020,7 @@ fn build_peer_list(
             name: record.name,
             address,
             port,
-            relation,
+            grant,
             online,
             since: record.paired_at,
             fingerprint: fingerprint(&record.ed25519_pub),
@@ -1037,7 +1039,7 @@ fn build_peer_list(
             name: peer.name.clone(),
             address,
             port,
-            relation: PeerRelation::None,
+            grant: PeerGrant::None,
             online: true,
             since: 0,
             fingerprint: peer.pubkey.map(|pk| fingerprint(&pk)).unwrap_or_default(),
@@ -1218,33 +1220,34 @@ mod tests {
     }
 
     #[test]
-    fn peers_merge_running_instances_and_grant_relations() {
-        let granted = record(1, "alpha", true, false);
-        let both = record(2, "beta", true, true);
-        let granted_by = record(3, "gamma", false, true);
+    fn peers_merge_running_instances_and_grant_states() {
+        let given = record(1, "alpha", true, false);
+        let mutual = record(2, "beta", true, true);
+        let received = record(3, "gamma", false, true);
         let stale_may_dial = record(4, "delta", false, true);
         let discovered_only = Uuid::from_u128(5);
         let live_beta = discovered(2, "beta-mdns", 22);
         let live_gamma = discovered(3, "gamma-mdns", 33);
         let live_unknown = discovered(5, "omega", 55);
-        let online_gamma = granted_by.device_id;
+        let online_beta = mutual.device_id;
+        let online_gamma = received.device_id;
 
         let peers = list(
-            vec![stale_may_dial, granted, both, granted_by],
+            vec![stale_may_dial, given, mutual, received],
             &[live_beta, live_gamma, live_unknown],
-            &[online_gamma],
+            &[online_beta, online_gamma],
         );
 
         assert_eq!(
             peers
                 .iter()
-                .map(|peer| (peer.name.as_str(), peer.relation, peer.online))
+                .map(|peer| (peer.name.as_str(), peer.grant, peer.online))
                 .collect::<Vec<_>>(),
             vec![
-                ("alpha", PeerRelation::Granted, false),
-                ("beta", PeerRelation::Granted, true),
-                ("gamma", PeerRelation::GrantedBy, true),
-                ("omega", PeerRelation::None, true),
+                ("alpha", PeerGrant::Given, false),
+                ("beta", PeerGrant::Mutual, true),
+                ("gamma", PeerGrant::Received, true),
+                ("omega", PeerGrant::None, true),
             ]
         );
 
@@ -1279,7 +1282,7 @@ mod tests {
         let peers = list(vec![stale], &[live], &[]);
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].name, "former-mdns");
-        assert_eq!(peers[0].relation, PeerRelation::None);
+        assert_eq!(peers[0].grant, PeerGrant::None);
         assert!(peers[0].online);
     }
 
@@ -1290,17 +1293,27 @@ mod tests {
         let peers = list(vec![], &[old], &[]);
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].id, Uuid::from_u128(10));
-        assert_eq!(peers[0].relation, PeerRelation::None);
+        assert_eq!(peers[0].grant, PeerGrant::None);
         assert!(peers[0].online);
     }
 
     #[test]
-    fn peers_keep_offline_granted_devices() {
-        let granted = record(8, "host", true, false);
-        let peers = list(vec![granted], &[], &[]);
+    fn peers_keep_offline_given_devices() {
+        let given = record(8, "host", true, false);
+        let peers = list(vec![given], &[], &[]);
         assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].relation, PeerRelation::Granted);
+        assert_eq!(peers[0].grant, PeerGrant::Given);
         assert!(!peers[0].online);
         assert_eq!(peers[0].address, "192.168.8.8");
+    }
+
+    #[test]
+    fn peers_demote_disconnected_mutual_grant_to_given() {
+        let mutual = record(11, "mutual", true, true);
+        let live = discovered(11, "mutual-mdns", 11);
+        let peers = list(vec![mutual], &[live], &[]);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].grant, PeerGrant::Given);
+        assert!(peers[0].online);
     }
 }
