@@ -1453,20 +1453,19 @@ async fn expose_whitelist_from_config_and_non_listening() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expose_range_covers_non_listening_ports() {
-    // Bind both servers before deriving the range so their ports are
-    // guaranteed free rather than hoping fixed offsets are unused.
+    // Bind both servers first and anchor the range at the bound port so the
+    // ports are guaranteed free and the range never overflows or rejects high
+    // ephemeral ports (macOS allocates them sequentially).
     let (lo, hi, inside_listening, outside) = loop {
         let inside_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let inside_listening = inside_listener.local_addr().unwrap().port();
-        let Some(lo) = inside_listening.checked_sub(10) else {
+        let Some(lo) = inside_listening.checked_sub(100) else {
             continue;
         };
-        let Some(hi) = lo.checked_add(100) else {
-            continue;
-        };
-        if lo <= 1024 || hi >= 60_000 {
+        if lo <= 1024 {
             continue;
         }
+        let hi = inside_listening;
         let outside_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let outside = outside_listener.local_addr().unwrap().port();
         if (lo..=hi).contains(&outside) {
