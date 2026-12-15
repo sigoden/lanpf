@@ -313,7 +313,7 @@ fn stored_peer_addr(node: &Node, id: Uuid) -> Option<String> {
 /// Grant the first node access on the second node, then return the second
 /// node's selector as seen by the consumer. The first argument is the
 /// consumer (rule owner); the second is the exposing host.
-async fn pair(consumer: &Node, host: &Node) -> String {
+async fn grant(consumer: &Node, host: &Node) -> String {
     let result: PeerGrantResult = host
         .call_ok(Command::PeerGrant {
             peers: vec![format!("127.0.0.1:{}", consumer.port)],
@@ -420,10 +420,10 @@ fn echo_roundtrip(port: u16, payload: &[u8]) -> Vec<u8> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pair_forward_and_remove() {
+async fn grant_forward_and_remove() {
     let a = Node::start().await;
     let b = Node::start().await;
-    let peer = pair(&a, &b).await;
+    let peer = grant(&a, &b).await;
     a.wait_online(1).await;
 
     let echo_port = start_echo_server();
@@ -480,7 +480,7 @@ async fn pair_forward_and_remove() {
 async fn forward_add_auto_listen_port() {
     let a = Node::start().await;
     let b = Node::start().await;
-    let peer = pair(&a, &b).await;
+    let peer = grant(&a, &b).await;
     a.wait_online(1).await;
     let echo_one = start_echo_server();
     let echo_two = start_echo_server();
@@ -558,7 +558,7 @@ async fn forward_add_auto_listen_port() {
 async fn forward_allows_non_listening_target_and_tracks_states() {
     let a = Node::start().await;
     let b = Node::start().await;
-    let peer = pair(&a, &b).await;
+    let peer = grant(&a, &b).await;
     a.wait_online(1).await;
 
     let target = free_port();
@@ -620,7 +620,7 @@ async fn forward_allows_non_listening_target_and_tracks_states() {
 async fn forward_rejects_duplicate_peer_target() {
     let a = Node::start().await;
     let b = Node::start().await;
-    let peer = pair(&a, &b).await;
+    let peer = grant(&a, &b).await;
     a.wait_online(1).await;
     let echo_port = start_echo_server();
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -680,7 +680,7 @@ async fn forward_rejects_duplicate_peer_target() {
 async fn forward_batch_reports_item_results_and_first_failure() {
     let a = Node::start().await;
     let b = Node::start().await;
-    let peer = pair(&a, &b).await;
+    let peer = grant(&a, &b).await;
     a.wait_online(1).await;
     let echo_one = start_echo_server();
     let echo_two = start_echo_server();
@@ -743,7 +743,7 @@ async fn forward_batch_reports_item_results_and_first_failure() {
 async fn large_transfer_half_close_and_concurrency() {
     let a = Node::start().await;
     let b = Node::start().await;
-    let peer = pair(&a, &b).await;
+    let peer = grant(&a, &b).await;
     a.wait_online(1).await;
     let echo_port = start_echo_server();
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -795,7 +795,7 @@ async fn large_transfer_half_close_and_concurrency() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unpaired_tls_client_is_rejected() {
+async fn unauthorized_tls_client_is_rejected() {
     lanpf_crypto::install_crypto_provider();
     let node = Node::start().await;
     let cert = std::fs::read(node.home.path().join("data/identity.crt")).unwrap();
@@ -819,7 +819,7 @@ async fn unpaired_tls_client_is_rejected() {
             let read = tokio::time::timeout(Duration::from_secs(3), tls.read(&mut buf)).await;
             assert!(
                 matches!(read, Ok(Ok(0)) | Ok(Err(_)) | Err(_)),
-                "server kept the connection open for an unpaired device"
+                "server kept the connection open for an unauthorized device"
             );
         }
     }
@@ -844,10 +844,6 @@ async fn cli_reports_documented_exit_codes() {
     let a = Node::start().await;
     let b = Node::start().await;
 
-    // The old pairing commands are gone.
-    assert_eq!(a.cli(&["peer", "add"]).status.code(), Some(2));
-    assert_eq!(a.cli(&["peer", "wait"]).status.code(), Some(2));
-
     // A malformed selector is a usage error, not "device not found".
     assert_eq!(a.cli(&["forward", "", "3000"]).status.code(), Some(2));
 
@@ -861,7 +857,7 @@ async fn cli_reports_documented_exit_codes() {
         .await;
     assert_eq!(not_granted.code, 4, "{not_granted:?}");
 
-    let peer = pair(&a, &b).await;
+    let peer = grant(&a, &b).await;
     a.wait_online(1).await;
     let echo_port = start_echo_server();
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -973,7 +969,7 @@ async fn json_outputs_and_single_instance() {
 async fn rules_survive_daemon_restart() {
     let a = Node::start().await;
     let b = Node::start().await;
-    let peer = pair(&a, &b).await;
+    let peer = grant(&a, &b).await;
     a.wait_online(1).await;
     let echo_port = start_echo_server();
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1028,7 +1024,7 @@ async fn rules_survive_daemon_restart() {
 async fn peer_set_address_updates_the_record() {
     let a = Node::start().await;
     let b = Node::start().await;
-    let peer = pair(&a, &b).await;
+    let peer = grant(&a, &b).await;
     a.wait_online(1).await;
     let b_status = b.status().await;
     let b_id = b_status.device_id;
@@ -1075,7 +1071,7 @@ async fn peer_list_and_selector_forms() {
     assert!(stderr.contains("lanpf grant"), "{stderr}");
     assert!(!stderr.contains("lanpf peer grant"), "{stderr}");
 
-    let _ = pair(&a, &b).await;
+    let _ = grant(&a, &b).await;
     a.wait_online(1).await;
 
     // Authorization is one-way: the host marks the device `given`, and the
@@ -1095,7 +1091,6 @@ async fn peer_list_and_selector_forms() {
     let stdout = String::from_utf8_lossy(&text.stdout);
     assert!(stdout.contains("ID"), "{stdout}");
     assert!(stdout.contains("GRANT"), "{stdout}");
-    assert!(!stdout.contains("DIRECTION"), "{stdout}");
     assert!(
         stdout.contains(&a.device_id().await.to_string()),
         "{stdout}"
@@ -1113,8 +1108,6 @@ async fn peer_list_and_selector_forms() {
     let consumer_value: serde_json::Value =
         serde_json::from_slice(&consumer_json.stdout).expect("valid json");
     assert_eq!(consumer_value["peers"][0]["grant"], "received");
-    assert!(consumer_value["peers"][0].get("relation").is_none());
-    assert!(consumer_value["peers"][0].get("direction").is_none());
 
     let echo_port = start_echo_server();
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1173,8 +1166,8 @@ async fn duplicate_names_are_ambiguous() {
     let a = Node::start().await;
     let b = Node::start().await;
     let c = Node::start().await;
-    let _ = pair(&a, &b).await;
-    let _ = pair(&a, &c).await;
+    let _ = grant(&a, &b).await;
+    let _ = grant(&a, &c).await;
     a.wait_online(2).await;
 
     let b_status = b.status().await;
@@ -1253,7 +1246,7 @@ async fn duplicate_names_are_ambiguous() {
 async fn grant_is_one_way() {
     let a = Node::start().await;
     let b = Node::start().await;
-    let peer = pair(&a, &b).await;
+    let peer = grant(&a, &b).await;
     a.wait_online(1).await;
 
     let host_view: PeerListResult = b.call_ok(Command::PeerList).await;
@@ -1282,7 +1275,7 @@ async fn grant_is_one_way() {
     );
 
     // Authorizing the reverse direction collapses into one `mutual` row per side.
-    let _ = pair(&b, &a).await;
+    let _ = grant(&b, &a).await;
     b.wait_online(1).await;
     let host_view: PeerListResult = b.call_ok(Command::PeerList).await;
     assert_eq!(host_view.peers.len(), 1);
@@ -1302,12 +1295,12 @@ async fn grant_is_one_way() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn revoking_one_side_of_mutual_grant_downgrades_relation() {
+async fn revoking_one_side_of_mutual_grant_downgrades_grant() {
     let a = Node::start().await;
     let b = Node::start().await;
-    let _ = pair(&a, &b).await;
+    let _ = grant(&a, &b).await;
     a.wait_online(1).await;
-    let _ = pair(&b, &a).await;
+    let _ = grant(&b, &a).await;
     b.wait_online(1).await;
 
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -1388,7 +1381,7 @@ async fn expose_whitelist_from_config_and_non_listening() {
     let p2 = free_port(); // a whitelist port that is not listening yet
     let a = Node::start().await;
     let b = Node::start_with_expose_ports(&[p1.to_string(), p2.to_string()]).await;
-    let peer = pair(&a, &b).await;
+    let peer = grant(&a, &b).await;
     a.wait_online(1).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
 
@@ -1477,7 +1470,7 @@ async fn expose_range_covers_non_listening_ports() {
     start_echo_server_on(outside);
     let a = Node::start().await;
     let b = Node::start_with_expose_ports(&[format!("{lo}-{hi}")]).await;
-    let peer = pair(&a, &b).await;
+    let peer = grant(&a, &b).await;
     a.wait_online(1).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
 
@@ -1530,7 +1523,7 @@ async fn expose_range_covers_non_listening_ports() {
 async fn forward_rejects_the_agent_port_inside_a_whitelist_range() {
     let a = Node::start().await;
     let b = Node::start().await;
-    let peer = pair(&a, &b).await;
+    let peer = grant(&a, &b).await;
     a.wait_online(1).await;
 
     // The range covers the host's agent port, so the exposure check alone
@@ -1592,7 +1585,7 @@ async fn expose_ports_hot_reload_updates_policy() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let a = Node::start().await;
     let b = Node::start().await;
-    let peer = pair(&a, &b).await;
+    let peer = grant(&a, &b).await;
     a.wait_online(1).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
 
@@ -1666,7 +1659,7 @@ async fn expose_ports_hot_reload_updates_policy() {
 async fn revoke_drops_session_and_cleans_inbound() {
     let a = Node::start().await;
     let b = Node::start().await;
-    let peer = pair(&a, &b).await;
+    let peer = grant(&a, &b).await;
     a.wait_online(1).await;
     let echo_port = start_echo_server();
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1719,10 +1712,10 @@ async fn revoke_drops_session_and_cleans_inbound() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn peers_and_ports_include_offline_devices() {
+async fn peers_and_forwards_include_offline_devices() {
     let a = Node::start().await;
     let b = Node::start().await;
-    let _ = pair(&a, &b).await;
+    let _ = grant(&a, &b).await;
     b.wait_online(1).await;
 
     let online: PeerListResult = b.call_ok(Command::PeerList).await;
@@ -1756,15 +1749,13 @@ async fn peers_and_ports_include_offline_devices() {
     assert_eq!(value["peers"][0]["online"], false);
     assert_eq!(value["peers"][0]["id"], a_id.to_string());
     assert_eq!(value["peers"][0]["grant"], "given");
-    assert!(value["peers"][0].get("relation").is_none());
-    assert!(value["peers"][0].get("direction").is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn peers_hide_offline_may_dial_records() {
     let consumer = Node::start().await;
     let host = Node::start().await;
-    let _ = pair(&consumer, &host).await;
+    let _ = grant(&consumer, &host).await;
     consumer.wait_online(1).await;
 
     // The active session proves the host is running even with mDNS disabled.
@@ -1795,7 +1786,7 @@ async fn peers_hide_offline_may_dial_records() {
 async fn unforward_works_offline_and_batches() {
     let a = Node::start().await;
     let b = Node::start().await;
-    let peer = pair(&a, &b).await;
+    let peer = grant(&a, &b).await;
     a.wait_online(1).await;
     let b_status = b.status().await;
     let b_name = b_status
@@ -1892,7 +1883,7 @@ async fn unforward_works_offline_and_batches() {
 }
 
 #[test]
-fn cli_surface_matches_redesign() {
+fn cli_surface_matches_commands() {
     let help = run_cli(&["--help"]);
     assert!(help.status.success(), "{help:?}");
     let text = String::from_utf8_lossy(&help.stdout);
@@ -1914,13 +1905,7 @@ fn cli_surface_matches_redesign() {
     let position = |command: &str| text.find(&format!("\n  {command} ")).unwrap();
     assert!(position("peers") < position("grant"), "{text}");
     assert!(position("forwards") < position("forward"), "{text}");
-    for removed in ["scan", "local", "remote", "inbound", "peer", "set-address"] {
-        assert!(
-            !text.contains(&format!("\n  {removed} ")),
-            "`{removed}` must not be public:\n{text}"
-        );
-    }
-    assert!(!text.contains("\n  pair "), "{text}");
+    assert!(!text.contains("\n  set-address "), "{text}");
 
     let grant = run_cli(&["grant", "--help"]);
     assert!(grant.status.success(), "{grant:?}");
@@ -1951,26 +1936,6 @@ fn cli_surface_matches_redesign() {
         assert!(text.contains(item), "{text}");
     }
 
-    // Removed commands fail instead of silently mapping to new ones.
-    for args in [
-        vec!["scan"],
-        vec!["local"],
-        vec!["remote"],
-        vec!["inbound"],
-        vec!["peer", "list"],
-        vec!["peer", "grant", "x"],
-        vec!["forward", "add", "x", "3000"],
-        vec!["forward", "list"],
-        vec!["forward", "remove", "3000"],
-    ] {
-        let output = run_cli(&args);
-        assert!(
-            !output.status.success(),
-            "`lanpf {}` should fail: {output:?}",
-            args.join(" ")
-        );
-    }
-
     // Port syntax errors are usage errors.
     assert_eq!(
         run_cli(&["forward", "127.0.0.1:1", "0"]).status.code(),
@@ -1983,12 +1948,4 @@ fn cli_surface_matches_redesign() {
         Some(2)
     );
     assert_eq!(run_cli(&["grant", "--json"]).status.code(), Some(2));
-
-    // The old commands are gone; the whitelist moved to `agent.expose_ports`.
-    assert_eq!(run_cli(&["pair", "127.0.0.1:1"]).status.code(), Some(2));
-    assert_eq!(run_cli(&["expose"]).status.code(), Some(2));
-    assert_eq!(run_cli(&["expose", "list"]).status.code(), Some(2));
-    assert_eq!(run_cli(&["expose", "add", "3000"]).status.code(), Some(2));
-    assert_eq!(run_cli(&["peer", "add"]).status.code(), Some(2));
-    assert_eq!(run_cli(&["peer", "wait"]).status.code(), Some(2));
 }

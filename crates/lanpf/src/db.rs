@@ -42,9 +42,6 @@ CREATE TABLE IF NOT EXISTS rule (
   updated_at INTEGER NOT NULL
 );
 
--- Retired: the expose whitelist moved to the config file (`agent.expose_ports`).
-DROP TABLE IF EXISTS expose;
-
 CREATE TABLE IF NOT EXISTS inbound_ref (
   peer_id TEXT NOT NULL,
   rule_id TEXT NOT NULL,
@@ -144,7 +141,6 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)
             .context("initialise database schema")?;
-        migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -220,7 +216,7 @@ impl Db {
         self.query_peers("WHERE may_dial = 1")
     }
 
-    /// Keep the historical name: a trust row, in either direction.
+    /// Any known device row, in either direction.
     pub fn get_peer(&self, device_id: Uuid) -> Result<Option<PeerRecord>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
@@ -234,8 +230,8 @@ impl Db {
         Ok(row)
     }
 
-    /// Keep the historical name: a trust row, in either direction. The TLS
-    /// server verifier separately enforces `may_connect`.
+    /// Find a known device by public key. The TLS server verifier separately
+    /// enforces `may_connect`.
     pub fn peer_by_pubkey(&self, pubkey: &[u8]) -> Result<Option<PeerRecord>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
@@ -476,44 +472,6 @@ impl Db {
         )?;
         Ok(())
     }
-
-    #[allow(dead_code)]
-    pub fn count_rules(&self) -> Result<usize> {
-        let conn = self.lock();
-        let n: i64 = conn.query_row("SELECT COUNT(*) FROM rule", [], |r| r.get(0))?;
-        Ok(n as usize)
-    }
-}
-
-fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let exists = stmt
-        .query_map([], |row| row.get::<_, String>(1))?
-        .any(|name| name.map(|name| name == column).unwrap_or(false));
-    if !exists {
-        conn.execute_batch(ddl)?;
-    }
-    Ok(())
-}
-
-fn migrate(conn: &Connection) -> Result<()> {
-    // Old databases have mutual `peer` rows; giving both direction flags the
-    // default of 1 preserves their previous behaviour. Fresh tables declare
-    // both columns with a default of 0 and the code sets them explicitly.
-    ensure_column(
-        conn,
-        "peer",
-        "may_connect",
-        "ALTER TABLE peer ADD COLUMN may_connect INTEGER NOT NULL DEFAULT 1",
-    )?;
-    ensure_column(
-        conn,
-        "peer",
-        "may_dial",
-        "ALTER TABLE peer ADD COLUMN may_dial INTEGER NOT NULL DEFAULT 1",
-    )?;
-    conn.pragma_update(None, "user_version", 1)?;
-    Ok(())
 }
 
 fn parse_uuid(s: String) -> rusqlite::Result<Uuid> {
@@ -646,7 +604,7 @@ mod tests {
         };
         db.insert_rule(&rule).unwrap();
         assert_eq!(db.list_rules().unwrap().len(), 1);
-        assert_eq!(db.count_rules().unwrap(), 1);
+        assert_eq!(db.list_rules().unwrap().len(), 1);
         db.update_rule_state(3000, RuleState::TargetGone, Some("gone"), 2)
             .unwrap();
         let got = db.get_rule(3000).unwrap().unwrap();
@@ -714,66 +672,6 @@ mod tests {
     }
 
     #[test]
-    fn drops_retired_expose_table() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("old.db");
-        {
-            let conn = rusqlite::Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE expose (
-                   port INTEGER PRIMARY KEY,
-                   created_at INTEGER NOT NULL
-                 );
-                 INSERT INTO expose (port, created_at) VALUES (3000, 0);",
-            )
-            .unwrap();
-        }
-        let _db = Db::open(&path).unwrap();
-        let exists: i64 = {
-            let conn = rusqlite::Connection::open(&path).unwrap();
-            conn.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'expose'",
-                [],
-                |r| r.get(0),
-            )
-        }
-        .unwrap();
-        assert_eq!(exists, 0);
-    }
-
-    #[test]
-    fn migrates_old_peer_rows_as_mutual() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("old.db");
-        {
-            let conn = rusqlite::Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE peer (
-                   device_id TEXT PRIMARY KEY,
-                   name TEXT NOT NULL,
-                   ed25519_pub BLOB NOT NULL,
-                   cert_der BLOB NOT NULL,
-                   last_addr TEXT,
-                   paired_at INTEGER NOT NULL,
-                   last_seen_at INTEGER
-                 );
-                 INSERT INTO peer VALUES (
-                   '11111111-1111-4111-8111-111111111111',
-                   'old-peer', x'01', x'02', '10.0.0.2:47811', 1, 2
-                 );",
-            )
-            .unwrap();
-        }
-        let db = Db::open(&path).unwrap();
-        let peers = db.list_trust().unwrap();
-        assert_eq!(peers.len(), 1);
-        assert!(peers[0].may_connect);
-        assert!(peers[0].may_dial);
-        assert_eq!(db.list_allowed().unwrap().len(), 1);
-        assert_eq!(db.list_dialable().unwrap().len(), 1);
-    }
-
-    #[test]
     fn peer_delete_cascades_rules() {
         let (_dir, db) = db();
         let p = peer("box", "10.0.0.2:47811");
@@ -796,6 +694,6 @@ mod tests {
                 params![p.device_id.to_string()],
             )
             .unwrap();
-        assert_eq!(db.count_rules().unwrap(), 0);
+        assert!(db.list_rules().unwrap().is_empty());
     }
 }

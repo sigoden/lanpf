@@ -11,6 +11,7 @@ use lanpf_core::ipc::*;
 use lanpf_core::protocol::{ControlMessage, DataHeader, RuleState};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tokio_util::sync::CancellationToken;
@@ -501,5 +502,3 @@ pub async fn start_restored_rules(daemon: &Arc<Daemon>) {
         }
     }
 }
-
-use tokio::io::AsyncWriteExt;

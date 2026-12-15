@@ -248,7 +248,7 @@ fn rule_state_rank(state: RuleState) -> u8 {
     }
 }
 
-fn port_rows(forwards: &[ForwardInfo]) -> Vec<Vec<String>> {
+fn forward_rows(forwards: &[ForwardInfo]) -> Vec<Vec<String>> {
     let mut sorted: Vec<&ForwardInfo> = forwards.iter().collect();
     sorted.sort_by_key(|f| (rule_state_rank(f.state), f.local));
     let ids: Vec<_> = sorted.iter().map(|f| f.peer_id).collect();
@@ -277,7 +277,7 @@ async fn forwards(args: crate::cli::JsonArgs) -> Result<(), CliError> {
     if args.json {
         return print_json(&result).map_err(CliError::internal);
     }
-    let rows = port_rows(&result.forwards);
+    let rows = forward_rows(&result.forwards);
     print_table(
         &[
             "LOCAL", "PEER ID", "PEER", "TARGET", "STATE", "SINCE", "ERROR",
@@ -643,8 +643,8 @@ mod tests {
     }
 
     #[test]
-    fn ports_table_sorts_active_first_and_labels_all_states() {
-        let rows = port_rows(&[
+    fn forwards_table_sorts_active_first_and_labels_all_states() {
+        let rows = forward_rows(&[
             forward_info(4000, RuleState::ListenError),
             forward_info(1000, RuleState::PeerOffline),
             forward_info(3000, RuleState::Active),

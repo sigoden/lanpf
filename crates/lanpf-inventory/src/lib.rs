@@ -37,9 +37,6 @@ impl ListenerEntry {
         PortInfo {
             port: self.port,
             bind: self.bind.iter().map(|ip| ip.to_string()).collect(),
-            pid: self.pid,
-            process: self.process.clone(),
-            user: self.user.clone(),
         }
     }
 }
@@ -188,21 +185,6 @@ pub fn classify(
     PortKind::Native
 }
 
-/// Return the entries that are neither lanpf's own agent listener nor a
-/// forwarding listener.
-pub fn native_entries(
-    entries: &[ListenerEntry],
-    self_pid: u32,
-    agent_port: u16,
-    forward_ports: &HashSet<u16>,
-) -> Vec<ListenerEntry> {
-    entries
-        .iter()
-        .filter(|e| classify(e, self_pid, agent_port, forward_ports) == PortKind::Native)
-        .cloned()
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,22 +235,5 @@ mod tests {
             classify(&entry(9999, Some(1)), 1, 47811, &forwards),
             PortKind::SelfPort
         );
-    }
-
-    #[test]
-    fn native_entries_filter() {
-        let mk = |port, pid| ListenerEntry {
-            port,
-            bind: vec![IpAddr::from([0, 0, 0, 0])],
-            pid,
-            process: None,
-            user: None,
-        };
-        let entries = vec![mk(47811, Some(1)), mk(3000, Some(1)), mk(8080, Some(2))];
-        let mut forwards = HashSet::new();
-        forwards.insert(3000u16);
-        let native = native_entries(&entries, 1, 47811, &forwards);
-        assert_eq!(native.len(), 1);
-        assert_eq!(native[0].port, 8080);
     }
 }

@@ -8,7 +8,7 @@
 |---|---|
 | `lanpf-core` | Frame and IPC codecs, protocol messages, grant/exposure round-trips, peer selectors and display names |
 | `lanpf-crypto` | Identity persistence, Ed25519 signatures, transcripts, fingerprints, certificate parsing and key pinning |
-| `lanpf-inventory` | Port classification, native filtering, self-listener exclusion, macOS `netstat` parsing |
+| `lanpf-inventory` | Port classification, self-listener exclusion, macOS `netstat` parsing |
 | `lanpf` | Configuration, database trust directions, peer-list merging, exposure policy, discovery TXT parsing, output helpers, port-spec parsing, table sorting and CLI utilities |
 | Loopback E2E | Two daemons, one-way and mutual grants, session establishment and grant-state refresh, exposure policy and non-listening targets, revocation and inbound cleanup, forwarding (100 MiB transfer, half-close, 100 concurrent streams, `:0` auto-port), duplicate-target rejection, batch forward/unforward semantics, offline `peers`/`forwards` states including hidden offline `received` entries, IPC privacy, exit codes, JSON, rule recovery, selectors and address updates |
 
@@ -25,7 +25,6 @@ cargo build --release -p lanpf
 
 - CI builds, tests, formats and lints the workspace on Ubuntu, macOS and Windows (`.github/workflows/ci.yaml`).
 - The loopback E2E suite runs on Unix (Linux and macOS); Windows runs the unit tests only.
-- macOS runs the full suite including the loopback E2E; Windows runs the unit tests. Both passed on the current tree.
 
 ## Two-host LAN run
 
@@ -54,8 +53,6 @@ Defects found during the run and fixed:
 - `lanpf forward` accepted a peer's agent port as the target when a whitelist range covered it,
   creating a rule that could never become active; the peer's announced agent port is now rejected
   with exit 8.
-- The old remote listing printed a listening whitelisted port twice; that command was removed in
-  the action-focused CLI redesign.
 - `daemon uninstall` with nothing installed exited 10 ("daemon unavailable"); it now exits 3.
 
 One operational caveat remains: on a Windows Public network profile, inbound is blocked by
