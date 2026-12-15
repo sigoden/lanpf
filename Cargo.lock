@@ -824,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "lanpf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -859,7 +859,7 @@ dependencies = [
 
 [[package]]
 name = "lanpf-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proptest",
  "serde",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "lanpf-crypto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
@@ -888,7 +888,7 @@ dependencies = [
 
 [[package]]
 name = "lanpf-inventory"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "lanpf-core",
