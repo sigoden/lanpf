@@ -19,7 +19,7 @@ pub enum Commands {
     /// Revoke the authorization of one or more devices.
     Revoke(RevokeArgs),
     /// List forwarding rules.
-    Ports(JsonArgs),
+    Forwards(JsonArgs),
     /// Create one or more forwarding rules to a peer.
     Forward(ForwardArgs),
     /// Remove one or more forwarding rules.

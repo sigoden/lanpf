@@ -22,7 +22,7 @@ use clap::Parser;
 #[tokio::main]
 async fn main() {
     // Behave like a conventional Unix tool when stdout is closed early (for
-    // example `lanpf ports | head`): terminate quietly instead of panicking
+    // example `lanpf forwards | head`): terminate quietly instead of panicking
     // on a failed `println!`.
     #[cfg(unix)]
     unsafe {

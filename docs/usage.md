@@ -9,7 +9,7 @@
 | `lanpf peers [--json]` | Running LAN instances and granted devices, including offline authorized ones |
 | `lanpf grant [PEER]... [--force] [--json]` | Authorize devices; without PEER, pick from an mDNS scan (text only) |
 | `lanpf revoke <PEER>... [--json]` | Revoke authorization and drop sessions |
-| `lanpf ports [--json]` | Local forwarding rules, including offline and broken states |
+| `lanpf forwards [--json]` | Local forwarding rules, including offline and broken states |
 | `lanpf forward <PEER> <PORT>[:<LOCAL_PORT>]... [--json]` | Create one or more forwarding rules |
 | `lanpf unforward <PEER> <PORT>[:<LOCAL_PORT>]... [--json]` | Remove one or more forwarding rules and close their listeners |
 | `lanpf set-address <PEER> <ip[:port]> [--json]` | Hidden advanced command: update a known device's stored address |
@@ -65,7 +65,7 @@ expose_ports = ["80", "443", "3000-4000", "8000-8100"]
 | `name@IP` | `mac-mini@192.168.8.23` | name and current address; port checked only when written |
 | Bare IP | `192.168.8.23`, `192.168.8.23:5000` | current address, unique |
 
-- Ambiguous matches exit 2 and list the candidates; use the full device ID shown by `lanpf peers` or `lanpf ports` to disambiguate.
+- Ambiguous matches exit 2 and list the candidates; use the full device ID shown by `lanpf peers` or `lanpf forwards` to disambiguate.
 - `lanpf grant` with a bare address is a manual target and must be an IP; hostnames must come from an interactive scan or a trust record.
 - Names come from the remote hostname, refreshed on session establishment and authenticated by the pinned key; `@` and whitespace become `-` at registration.
 - A rule ID is its local listening port; listeners are always `127.0.0.1`, so the address is omitted.
@@ -98,10 +98,10 @@ created 8080 -> nix@192.168.8.10:8080 (active)
 
 ### Listing rules
 
-`lanpf ports` lists every local rule, including unavailable ones:
+`lanpf forwards` lists every local rule, including unavailable ones:
 
 ```sh
-$ lanpf ports
+$ lanpf forwards
 LOCAL  PEER ID   PEER                   TARGET  STATE          SINCE  ERROR
 3000   5e6f7a8b  nix@192.168.8.10       3000    active         2m ago  -
 52714  5e6f7a8b  nix@192.168.8.10       5000    target_gone    1m ago  target port 5000 is no longer listening on the peer
@@ -141,7 +141,7 @@ Every data command's `--json` prints one object with `schema: 2`; errors go to s
 ```
 
 - `lanpf peers --json` includes offline `given` devices with `online: false` and `grant` (`none`, `given`, `received` or `mutual`). LAN-only entries have `since: 0` and an empty `fingerprint` when the mDNS record omits the key.
-- `lanpf ports --json` preserves each rule's `state` enum and `error` field.
+- `lanpf forwards --json` preserves each rule's `state` enum and `error` field.
 - `lanpf forward --json` and `lanpf unforward --json` return per-item results: success items include `ok: true` and the resulting rule (`local`, `peer`, `target`, `state`; `unforward` returns the removed `local`), failure items include `ok: false`, `code`, and `message`.
 - `lanpf grant --json` returns `{schema, granted, failed}` and exits non-zero when `failed` is non-empty.
 - Peer-scoped entries carry `id` (full UUID; `ForwardInfo` calls it `peer_id`); `daemon status` carries this machine's `device_id` and `fingerprint`.

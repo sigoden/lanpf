@@ -580,7 +580,7 @@ async fn forward_allows_non_listening_target_and_tracks_states() {
         .as_deref()
         .is_some_and(|e| e.contains("not listening")));
 
-    let text = a.cli(&["ports"]);
+    let text = a.cli(&["forwards"]);
     assert!(text.status.success(), "{text:?}");
     let stdout = String::from_utf8_lossy(&text.stdout);
     assert!(stdout.contains("target_gone"), "{stdout}");
@@ -603,14 +603,14 @@ async fn forward_allows_non_listening_target_and_tracks_states() {
     a.wait_offline().await;
     a.wait_rule_state(local, RuleState::PeerOffline).await;
 
-    let json = a.cli(&["ports", "--json"]);
+    let json = a.cli(&["forwards", "--json"]);
     assert!(json.status.success(), "{json:?}");
     let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(value["schema"], 2);
     assert_eq!(value["forwards"][0]["state"], "peer_offline");
     assert_eq!(value["forwards"][0]["local"], local);
 
-    let text = a.cli(&["ports"]);
+    let text = a.cli(&["forwards"]);
     assert!(text.status.success(), "{text:?}");
     let stdout = String::from_utf8_lossy(&text.stdout);
     assert!(stdout.contains("peer_offline"), "{stdout}");
@@ -950,7 +950,7 @@ async fn json_outputs_and_single_instance() {
     assert_eq!(value["schema"], 2);
     assert!(value["peers"].is_array());
 
-    let ports = a.cli(&["ports", "--json"]);
+    let ports = a.cli(&["forwards", "--json"]);
     assert!(ports.status.success());
     let value: serde_json::Value = serde_json::from_slice(&ports.stdout).unwrap();
     assert_eq!(value["schema"], 2);
@@ -1226,7 +1226,7 @@ async fn duplicate_names_are_ambiguous() {
         assert!(err.message.contains(&lanpf_core::short_id(id)), "{err:?}");
     }
     assert!(err.message.contains("lanpf peers"), "{err:?}");
-    assert!(err.message.contains("lanpf ports"), "{err:?}");
+    assert!(err.message.contains("lanpf forwards"), "{err:?}");
     assert!(!err.message.contains("lanpf remote"), "{err:?}");
     assert!(!err.message.contains("lanpf peer list"), "{err:?}");
 
@@ -1404,7 +1404,7 @@ async fn expose_whitelist_from_config_and_non_listening() {
     assert_eq!(added.state, RuleState::TargetGone);
 
     // The text table must show why the rule is not active.
-    let listed = a.cli(&["ports"]);
+    let listed = a.cli(&["forwards"]);
     assert!(listed.status.success(), "{listed:?}");
     let stdout = String::from_utf8_lossy(&listed.stdout);
     assert!(stdout.contains("target_gone"), "{stdout}");
@@ -1901,7 +1901,7 @@ fn cli_surface_matches_redesign() {
         "revoke",
         "peers",
         "forward",
-        "ports",
+        "forwards",
         "unforward",
         "serve",
         "daemon",
@@ -1913,7 +1913,7 @@ fn cli_surface_matches_redesign() {
     }
     let position = |command: &str| text.find(&format!("\n  {command} ")).unwrap();
     assert!(position("peers") < position("grant"), "{text}");
-    assert!(position("ports") < position("forward"), "{text}");
+    assert!(position("forwards") < position("forward"), "{text}");
     for removed in ["scan", "local", "remote", "inbound", "peer", "set-address"] {
         assert!(
             !text.contains(&format!("\n  {removed} ")),
