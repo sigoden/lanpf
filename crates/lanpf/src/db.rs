@@ -78,7 +78,7 @@ pub struct PeerRecord {
     pub last_addr: Option<String>,
     pub paired_at: i64,
     pub last_seen_at: Option<i64>,
-    /// This device may connect to this machine (set by `lanpf peer grant`).
+    /// This device may connect to this machine (set by `lanpf grant`).
     pub may_connect: bool,
     /// This machine may dial the device (it authorized this machine).
     pub may_dial: bool,
@@ -210,7 +210,7 @@ impl Db {
         self.query_peers("")
     }
 
-    /// Devices this machine authorized to connect (`lanpf peer list`).
+    /// Devices this machine authorized to connect (`lanpf peers`).
     pub fn list_allowed(&self) -> Result<Vec<PeerRecord>> {
         self.query_peers("WHERE may_connect = 1")
     }

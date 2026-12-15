@@ -1,15 +1,16 @@
 //! Implementation of the CLI subcommands (client side).
 
-use crate::cli::{Commands, DaemonCmd, ForwardCmd, PeerCmd};
+use crate::cli::{parse_port_spec, Commands, DaemonCmd, PortSpec};
 use crate::client::{self, CliError};
-use crate::config::{parse_duration, Config};
+use crate::config::Config;
 use crate::daemon;
 use crate::install;
-use crate::output::{join_ports, print_table};
+use crate::output::print_table;
 use crate::paths::Paths;
 use crate::util::{format_uptime, print_json, relative_time};
 use lanpf_core::error::ExitCode;
 use lanpf_core::ipc::*;
+use lanpf_core::protocol::RuleState;
 use lanpf_core::{short_id, short_ids, PROTOCOL_VERSION};
 use serde::de::DeserializeOwned;
 use std::io::{IsTerminal, Write};
@@ -28,42 +29,15 @@ fn paths() -> Result<Paths, CliError> {
     Paths::resolve().map_err(CliError::internal)
 }
 
-fn offline_notice(result: &RemoteResult) -> Option<String> {
-    if result.offline_peers.is_empty() {
-        if result.offline.is_empty() {
-            return None;
-        }
-        return Some(format!(
-            "skipping offline device(s): {}",
-            result.offline.join(", ")
-        ));
-    }
-    let list = result
-        .offline_peers
-        .iter()
-        .map(|peer| format!("{} [{}]", peer.peer, short_id(peer.id)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    Some(format!("skipping offline device(s): {list}"))
-}
-
 pub async fn dispatch(command: Commands) -> Result<(), CliError> {
     match command {
-        Commands::Scan(args) => scan(args).await,
-        Commands::Peer(cmd) => match cmd {
-            PeerCmd::List(args) => peer_list(args).await,
-            PeerCmd::Grant(args) => peer_grant(args).await,
-            PeerCmd::Revoke(args) => peer_revoke(args).await,
-            PeerCmd::SetAddress(args) => peer_set_address(args).await,
-        },
-        Commands::Local(args) => local(args).await,
-        Commands::Remote(args) => remote(args).await,
-        Commands::Forward(cmd) => match cmd {
-            ForwardCmd::Add(args) => forward_add(args).await,
-            ForwardCmd::List(args) => forward_list(args).await,
-            ForwardCmd::Remove(args) => forward_remove(args).await,
-        },
-        Commands::Inbound(args) => inbound(args).await,
+        Commands::Grant(args) => grant(args).await,
+        Commands::Revoke(args) => revoke(args).await,
+        Commands::Peers(args) => peers(args).await,
+        Commands::Forward(args) => forward(args).await,
+        Commands::Ports(args) => ports(args).await,
+        Commands::Unforward(args) => unforward(args).await,
+        Commands::SetAddress(args) => set_address(args).await,
         Commands::Serve(args) => serve(args).await,
         Commands::Daemon(cmd) => match cmd {
             DaemonCmd::Start => daemon_start().await,
@@ -75,73 +49,20 @@ pub async fn dispatch(command: Commands) -> Result<(), CliError> {
     }
 }
 
-fn scan_state(peer: &ScanPeer) -> &'static str {
-    if peer.version != PROTOCOL_VERSION {
-        "incompatible"
-    } else if peer.authorized {
-        "authorized"
-    } else if peer.known {
-        "server"
-    } else {
-        "unknown"
-    }
-}
-
-async fn scan(args: crate::cli::ScanArgs) -> Result<(), CliError> {
-    let paths = paths()?;
-    let timeout_ms = match args.timeout.as_deref() {
-        Some(raw) => parse_duration(raw)
-            .map_err(|e| CliError::new(ExitCode::Usage, format!("{e:#}")))?
-            .as_millis() as u64,
-        None => 0,
-    };
-    let response = client::call(&paths, Command::Scan { timeout_ms }, true).await?;
-    let result: ScanResult = decode(response.data)?;
-    if args.json {
-        return print_json(&result).map_err(CliError::internal);
-    }
-    if result.peers.is_empty() {
-        println!("no devices discovered");
-        eprintln!(
-            "hint: start the daemon on the other device (`lanpf daemon start` or `lanpf serve`), \
-             or use `lanpf peer grant <ip>[:port]`"
-        );
-        return Ok(());
-    }
-    let ids: Vec<_> = result.peers.iter().map(|p| p.id).collect();
-    let short = short_ids(&ids);
-    let rows: Vec<Vec<String>> = result
-        .peers
-        .iter()
-        .zip(short)
-        .map(|(p, id)| {
-            vec![
-                id,
-                p.peer.clone(),
-                p.port.to_string(),
-                p.version.to_string(),
-                scan_state(p).to_string(),
-            ]
-        })
-        .collect();
-    print_table(&["PEER ID", "PEER", "PORT", "VERSION", "STATE"], &rows);
-    Ok(())
-}
-
-async fn peer_grant(args: crate::cli::PeerGrantArgs) -> Result<(), CliError> {
+async fn grant(args: crate::cli::GrantArgs) -> Result<(), CliError> {
     let paths = paths()?;
     let mut selectors = args.peers.clone();
     if selectors.is_empty() {
         if args.json {
             return Err(CliError::new(
                 ExitCode::Usage,
-                "`lanpf peer grant --json` requires at least one PEER",
+                "`lanpf grant --json` requires at least one PEER",
             ));
         }
         if !std::io::stdin().is_terminal() {
             return Err(CliError::new(
                 ExitCode::Usage,
-                "stdin is not a terminal; pass a PEER: `lanpf peer grant <name|uuid|ip>`",
+                "stdin is not a terminal; pass a PEER: `lanpf grant <name|uuid|ip>`",
             ));
         }
         let Some(selector) = interactive_grant_target(&paths).await? else {
@@ -255,7 +176,7 @@ async fn interactive_grant_target(paths: &Paths) -> Result<Option<String>, CliEr
     Ok(Some(peer.id.to_string()))
 }
 
-async fn peer_revoke(args: crate::cli::PeerRevokeArgs) -> Result<(), CliError> {
+async fn revoke(args: crate::cli::RevokeArgs) -> Result<(), CliError> {
     let paths = paths()?;
     let response = client::call(&paths, Command::PeerRevoke { peers: args.peers }, true).await?;
     let result: PeerRevokeResult = decode(response.data)?;
@@ -268,21 +189,16 @@ async fn peer_revoke(args: crate::cli::PeerRevokeArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-async fn peer_list(args: crate::cli::JsonArgs) -> Result<(), CliError> {
-    let paths = paths()?;
-    let response = client::call(&paths, Command::PeerList, true).await?;
-    let result: PeerListResult = decode(response.data)?;
-    if args.json {
-        return print_json(&result).map_err(CliError::internal);
-    }
-    if result.peers.is_empty() {
-        println!("no devices are authorized to access this machine");
-        eprintln!("hint: use `lanpf peer grant` to authorize a device");
-        return Ok(());
-    }
-    let rows: Vec<Vec<String>> = result
-        .peers
-        .iter()
+fn peer_rows(peers: &[PeerListEntry]) -> Vec<Vec<String>> {
+    let mut sorted: Vec<&PeerListEntry> = peers.iter().collect();
+    sorted.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    sorted
+        .into_iter()
         .map(|p| {
             vec![
                 p.id.to_string(),
@@ -297,12 +213,75 @@ async fn peer_list(args: crate::cli::JsonArgs) -> Result<(), CliError> {
                 relative_time(p.since),
             ]
         })
-        .collect();
+        .collect()
+}
+
+async fn peers(args: crate::cli::JsonArgs) -> Result<(), CliError> {
+    let paths = paths()?;
+    let response = client::call(&paths, Command::PeerList, true).await?;
+    let result: PeerListResult = decode(response.data)?;
+    if args.json {
+        return print_json(&result).map_err(CliError::internal);
+    }
+    if result.peers.is_empty() {
+        println!("no devices are authorized to access this machine");
+        eprintln!("hint: use `lanpf grant` to authorize a device");
+        return Ok(());
+    }
+    let rows = peer_rows(&result.peers);
     print_table(&["ID", "NAME", "ADDRESS", "PORT", "STATE", "SINCE"], &rows);
     Ok(())
 }
 
-async fn peer_set_address(args: crate::cli::PeerSetAddressArgs) -> Result<(), CliError> {
+fn rule_state_rank(state: RuleState) -> u8 {
+    match state {
+        RuleState::Active => 0,
+        RuleState::TargetGone => 1,
+        RuleState::PeerOffline => 2,
+        RuleState::ListenError => 3,
+    }
+}
+
+fn port_rows(forwards: &[ForwardInfo]) -> Vec<Vec<String>> {
+    let mut sorted: Vec<&ForwardInfo> = forwards.iter().collect();
+    sorted.sort_by_key(|f| (rule_state_rank(f.state), f.local));
+    let ids: Vec<_> = sorted.iter().map(|f| f.peer_id).collect();
+    let short = short_ids(&ids);
+    sorted
+        .into_iter()
+        .zip(short)
+        .map(|(f, id)| {
+            vec![
+                f.local.to_string(),
+                id,
+                f.peer.clone(),
+                f.target.to_string(),
+                f.state.as_str().to_string(),
+                relative_time(f.since),
+                f.error.clone().unwrap_or_else(|| "-".into()),
+            ]
+        })
+        .collect()
+}
+
+async fn ports(args: crate::cli::JsonArgs) -> Result<(), CliError> {
+    let paths = paths()?;
+    let response = client::call(&paths, Command::ForwardList, true).await?;
+    let result: ForwardListResult = decode(response.data)?;
+    if args.json {
+        return print_json(&result).map_err(CliError::internal);
+    }
+    let rows = port_rows(&result.forwards);
+    print_table(
+        &[
+            "LOCAL", "PEER ID", "PEER", "TARGET", "STATE", "SINCE", "ERROR",
+        ],
+        &rows,
+    );
+    Ok(())
+}
+
+async fn set_address(args: crate::cli::SetAddressArgs) -> Result<(), CliError> {
     let paths = paths()?;
     let response = client::call(
         &paths,
@@ -321,7 +300,7 @@ async fn peer_set_address(args: crate::cli::PeerSetAddressArgs) -> Result<(), Cl
     Ok(())
 }
 
-/// Render `peer set-address` for the three states a device can be in: online,
+/// Render `set-address` for the three states a device can be in: online,
 /// offline but dialed in the background, and offline and not dialed at all
 /// (an authorized device this machine never dials).
 fn set_address_line(result: &PeerSetAddressResult) -> String {
@@ -336,233 +315,146 @@ fn set_address_line(result: &PeerSetAddressResult) -> String {
     }
 }
 
-async fn local(args: crate::cli::JsonArgs) -> Result<(), CliError> {
-    let paths = paths()?;
-    let response = client::call(&paths, Command::Local, true).await?;
-    let result: LocalResult = decode(response.data)?;
-    if args.json {
-        return print_json(&result).map_err(CliError::internal);
-    }
-    let rows: Vec<Vec<String>> = result
-        .ports
-        .iter()
-        .map(|p| {
-            vec![
-                p.port.to_string(),
-                p.bind_display(),
-                p.process_display().to_string(),
-                p.pid_display(),
-                p.user_display().to_string(),
-            ]
+fn parse_specs(raws: &[String]) -> Result<Vec<(String, PortSpec)>, CliError> {
+    raws.iter()
+        .map(|raw| {
+            parse_port_spec(raw)
+                .map(|spec| (raw.clone(), spec))
+                .map_err(|err| {
+                    CliError::new(
+                        ExitCode::Usage,
+                        format!("invalid port specification `{raw}`: {err}"),
+                    )
+                })
         })
-        .collect();
-    print_table(&["PORT", "BIND", "PROCESS", "PID", "USER"], &rows);
-    Ok(())
+        .collect()
 }
 
-async fn remote(args: crate::cli::RemoteArgs) -> Result<(), CliError> {
+async fn forward(args: crate::cli::ForwardArgs) -> Result<(), CliError> {
     let paths = paths()?;
-    let response = client::call(
-        &paths,
-        Command::Remote {
-            peer: args.peer.clone(),
-        },
-        true,
-    )
-    .await?;
-    let result: RemoteResult = decode(response.data)?;
-    if !args.json {
-        if let Some(note) = offline_notice(&result) {
-            eprintln!("{note}");
-        }
-    }
-    if args.json {
-        return print_json(&result).map_err(CliError::internal);
-    }
-    let mut ids = Vec::new();
-    let mut rows = Vec::new();
-    for peer in &result.peers {
-        for port in &peer.ports {
-            ids.push(peer.id);
-            rows.push(vec![
-                peer.peer.clone(),
-                port.port.to_string(),
-                if port.listening {
-                    "listening".into()
-                } else {
-                    "not listening".into()
-                },
-                if port.bind.is_empty() {
-                    "-".into()
-                } else {
-                    port.bind.join(",")
-                },
-                port.process.clone().unwrap_or_else(|| "-".into()),
-                port.user.clone().unwrap_or_else(|| "-".into()),
-                if port.forwarded.is_empty() {
-                    "-".into()
-                } else {
-                    format!("-> {}", join_ports(&port.forwarded))
-                },
-            ]);
-        }
-        // Whitelist ranges may cover ports that are not listening; surface
-        // them so the consumer learns the server's exposure policy. A single
-        // port already listed above is not repeated as a one-port range.
-        let listed_ports: Vec<u16> = peer.ports.iter().map(|p| p.port).collect();
-        for range in &peer.ranges {
-            if range.lo == range.hi && listed_ports.contains(&range.lo) {
-                continue;
+    let specs = parse_specs(&args.ports)?;
+    let mut items = Vec::with_capacity(specs.len());
+    let mut first_failure: Option<ExitCode> = None;
+    for (raw, spec) in specs {
+        let call = client::call(
+            &paths,
+            Command::ForwardAdd {
+                peer: args.peer.clone(),
+                target_port: spec.server_port,
+                listen: Some(spec.listen_port()),
+            },
+            true,
+        )
+        .await;
+        match call {
+            Ok(response) => {
+                let result: ForwardAddResult = decode(response.data)?;
+                if !args.json {
+                    println!(
+                        "created {} -> {}:{} ({})",
+                        result.local, result.peer, result.target, result.state
+                    );
+                }
+                items.push(ForwardBatchItem {
+                    ok: true,
+                    peer: result.peer,
+                    target: result.target,
+                    local: Some(result.local),
+                    state: Some(result.state),
+                    code: None,
+                    message: None,
+                });
             }
-            ids.push(peer.id);
-            rows.push(vec![
-                peer.peer.clone(),
-                range.display(),
-                "whitelisted".into(),
-                "-".into(),
-                "-".into(),
-                "-".into(),
-                "-".into(),
-            ]);
+            Err(err) => {
+                first_failure.get_or_insert(err.code);
+                if !args.json {
+                    eprintln!("failed to forward {} {}: {}", args.peer, raw, err.message);
+                }
+                items.push(ForwardBatchItem {
+                    ok: false,
+                    peer: args.peer.clone(),
+                    target: spec.server_port,
+                    local: None,
+                    state: None,
+                    code: Some(err.code.code()),
+                    message: Some(err.message),
+                });
+            }
         }
     }
-    let short = short_ids(&ids);
-    let rows: Vec<Vec<String>> = rows
-        .into_iter()
-        .zip(short)
-        .map(|(mut row, id)| {
-            row.insert(0, id);
-            row
-        })
-        .collect();
-    print_table(
-        &[
-            "PEER ID",
-            "PEER",
-            "PORT",
-            "STATE",
-            "BIND",
-            "PROCESS",
-            "USER",
-            "FORWARDED",
-        ],
-        &rows,
-    );
+    if args.json {
+        let output = ForwardBatchResult {
+            schema: lanpf_core::JSON_SCHEMA,
+            results: items,
+        };
+        print_json(&output).map_err(CliError::internal)?;
+    }
+    if let Some(code) = first_failure {
+        return Err(CliError::new(code, ""));
+    }
     Ok(())
 }
 
-async fn forward_add(args: crate::cli::ForwardAddArgs) -> Result<(), CliError> {
+async fn unforward(args: crate::cli::UnforwardArgs) -> Result<(), CliError> {
     let paths = paths()?;
-    let response = client::call(
-        &paths,
-        Command::ForwardAdd {
-            peer: args.peer,
-            target_port: args.target_port,
-            listen: args.listen,
-        },
-        true,
-    )
-    .await?;
-    let result: ForwardAddResult = decode(response.data)?;
-    if args.json {
-        return print_json(&result).map_err(CliError::internal);
+    let specs = parse_specs(&args.ports)?;
+    let mut items = Vec::with_capacity(specs.len());
+    let mut first_failure: Option<ExitCode> = None;
+    for (raw, spec) in specs {
+        let call = client::call(
+            &paths,
+            Command::ForwardRemoveTarget {
+                peer: args.peer.clone(),
+                target_port: spec.server_port,
+                local_port: spec.local_port,
+            },
+            true,
+        )
+        .await;
+        match call {
+            Ok(response) => {
+                let result: ForwardRemoveResult = decode(response.data)?;
+                if !args.json {
+                    println!(
+                        "removed {} ({}:{})",
+                        result.removed, args.peer, spec.server_port
+                    );
+                }
+                items.push(UnforwardBatchItem {
+                    ok: true,
+                    peer: args.peer.clone(),
+                    target: spec.server_port,
+                    local: Some(result.removed),
+                    code: None,
+                    message: None,
+                });
+            }
+            Err(err) => {
+                first_failure.get_or_insert(err.code);
+                if !args.json {
+                    eprintln!("failed to unforward {} {}: {}", args.peer, raw, err.message);
+                }
+                items.push(UnforwardBatchItem {
+                    ok: false,
+                    peer: args.peer.clone(),
+                    target: spec.server_port,
+                    local: None,
+                    code: Some(err.code.code()),
+                    message: Some(err.message),
+                });
+            }
+        }
     }
-    println!(
-        "created {} -> {}:{} ({})",
-        result.local, result.peer, result.target, result.state
-    );
-    Ok(())
-}
-
-async fn forward_list(args: crate::cli::JsonArgs) -> Result<(), CliError> {
-    let paths = paths()?;
-    let response = client::call(&paths, Command::ForwardList, true).await?;
-    let result: ForwardListResult = decode(response.data)?;
     if args.json {
-        return print_json(&result).map_err(CliError::internal);
+        let output = UnforwardBatchResult {
+            schema: lanpf_core::JSON_SCHEMA,
+            results: items,
+        };
+        print_json(&output).map_err(CliError::internal)?;
     }
-    let ids: Vec<_> = result.forwards.iter().map(|f| f.peer_id).collect();
-    let short = short_ids(&ids);
-    let rows: Vec<Vec<String>> = result
-        .forwards
-        .iter()
-        .zip(short)
-        .map(|(f, id)| {
-            vec![
-                f.local.to_string(),
-                id,
-                f.peer.clone(),
-                f.target.to_string(),
-                f.state.as_str().to_string(),
-                relative_time(f.since),
-                f.error.clone().unwrap_or_else(|| "-".into()),
-            ]
-        })
-        .collect();
-    print_table(
-        &[
-            "LOCAL", "PEER ID", "PEER", "TARGET", "STATE", "SINCE", "ERROR",
-        ],
-        &rows,
-    );
-    Ok(())
-}
-
-async fn forward_remove(args: crate::cli::ForwardRemoveArgs) -> Result<(), CliError> {
-    let paths = paths()?;
-    let response = client::call(
-        &paths,
-        Command::ForwardRemove {
-            local_port: args.local_port,
-        },
-        true,
-    )
-    .await?;
-    let result: ForwardRemoveResult = decode(response.data)?;
-    if args.json {
-        return print_json(&result).map_err(CliError::internal);
+    if let Some(code) = first_failure {
+        return Err(CliError::new(code, ""));
     }
-    println!("removed {}", result.removed);
-    Ok(())
-}
-
-async fn inbound(args: crate::cli::JsonArgs) -> Result<(), CliError> {
-    let paths = paths()?;
-    let response = client::call(&paths, Command::Inbound, true).await?;
-    let result: InboundResult = decode(response.data)?;
-    if args.json {
-        return print_json(&result).map_err(CliError::internal);
-    }
-    let ids: Vec<_> = result.inbound.iter().map(|i| i.id).collect();
-    let short = short_ids(&ids);
-    let rows: Vec<Vec<String>> = result
-        .inbound
-        .iter()
-        .zip(short)
-        .map(|(i, id)| {
-            vec![
-                id,
-                i.peer.clone(),
-                i.my_port.to_string(),
-                i.peer_listen.to_string(),
-                relative_time(i.since),
-                relative_time(i.last_seen),
-                if i.online { "online" } else { "offline" }.to_string(),
-            ]
-        })
-        .collect();
-    print_table(
-        &[
-            "PEER ID",
-            "PEER",
-            "MY PORT",
-            "PEER LISTEN",
-            "SINCE",
-            "LAST SEEN",
-            "STATE",
-        ],
-        &rows,
-    );
     Ok(())
 }
 
@@ -680,6 +572,68 @@ fn uninstall_result(target: Option<String>) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
+
+    fn peer_entry(id: Uuid, name: &str, online: bool) -> PeerListEntry {
+        PeerListEntry {
+            id,
+            name: name.into(),
+            address: "192.168.8.10".into(),
+            port: 47811,
+            online,
+            since: 1,
+            fingerprint: "00".repeat(32),
+        }
+    }
+
+    fn forward_info(local: u16, state: RuleState) -> ForwardInfo {
+        ForwardInfo {
+            local,
+            peer: "nix@192.168.8.10".into(),
+            peer_id: Uuid::from_u128(1),
+            target: local,
+            state,
+            since: 1,
+            error: (state != RuleState::Active).then(|| format!("why {}", state.as_str())),
+        }
+    }
+
+    #[test]
+    fn peers_table_puts_online_first_and_shows_state() {
+        let rows = peer_rows(&[
+            peer_entry(Uuid::from_u128(1), "zeta", true),
+            peer_entry(Uuid::from_u128(2), "beta", false),
+            peer_entry(Uuid::from_u128(3), "alpha", false),
+        ]);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0][1], "zeta");
+        assert_eq!(rows[0][4], "online");
+        assert_eq!(rows[1][1], "alpha");
+        assert_eq!(rows[1][4], "offline");
+        assert_eq!(rows[2][1], "beta");
+        assert_eq!(rows[2][4], "offline");
+    }
+
+    #[test]
+    fn ports_table_sorts_active_first_and_labels_all_states() {
+        let rows = port_rows(&[
+            forward_info(4000, RuleState::ListenError),
+            forward_info(1000, RuleState::PeerOffline),
+            forward_info(3000, RuleState::Active),
+            forward_info(2000, RuleState::TargetGone),
+        ]);
+        let states: Vec<&str> = rows.iter().map(|r| r[4].as_str()).collect();
+        assert_eq!(
+            states,
+            vec!["active", "target_gone", "peer_offline", "listen_error"]
+        );
+        let locals: Vec<&str> = rows.iter().map(|r| r[0].as_str()).collect();
+        assert_eq!(locals, vec!["3000", "2000", "1000", "4000"]);
+        assert_eq!(rows[0][6], "-");
+        for row in &rows[1..] {
+            assert!(row[6].starts_with("why "), "{row:?}");
+        }
+    }
 
     #[test]
     fn uninstall_without_an_entry_is_not_found() {
@@ -697,7 +651,7 @@ mod tests {
         PeerSetAddressResult {
             schema: 2,
             peer: "mac-mini@192.168.8.11".into(),
-            id: uuid::Uuid::parse_str("11111111-2222-4333-8444-555555555555").unwrap(),
+            id: Uuid::parse_str("11111111-2222-4333-8444-555555555555").unwrap(),
             address: "192.168.8.11:47811".into(),
             online,
             retrying,

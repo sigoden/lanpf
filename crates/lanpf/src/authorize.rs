@@ -1,4 +1,4 @@
-//! One-way device authorization (`lanpf peer grant` / `peer revoke`) and the
+//! One-way device authorization (`lanpf grant` / `lanpf revoke`) and the
 //! read-only identity query used when a consumer learns a server.
 //!
 //! The exposing device S opens a `FPG1` channel to the consumer C. S stores C
@@ -121,7 +121,7 @@ impl Daemon {
             Ok(_) => Err(ipc_err(
                 ExitCode::DeviceNotFound,
                 format!(
-                    "`{s}` is not a known device; use a name/ID from `lanpf scan` or an IP address"
+                    "`{s}` is not a known device; pass an IP address or run `lanpf grant` without a selector to scan"
                 ),
             )),
             Err(err) => Err(ipc_err(
@@ -151,7 +151,7 @@ impl Daemon {
                         ipc_err(
                             ExitCode::DeviceNotFound,
                             format!(
-                                "{} has no known address; use `lanpf peer set-address` first",
+                                "{} has no known address; use `lanpf set-address` first",
                                 self.display_peer(peer)
                             ),
                         )
@@ -168,7 +168,7 @@ impl Daemon {
     }
 
     // ------------------------------------------------------------------
-    // `lanpf peer grant`
+    // `lanpf grant`
     // ------------------------------------------------------------------
 
     pub async fn peer_grant_json(
@@ -580,7 +580,7 @@ impl Daemon {
                 reject(
                     &mut stream,
                     &format!(
-                        "grant refused: the other device still trusts an old key for {}; run `lanpf peer revoke {}` there, then retry this grant",
+                        "grant refused: the other device still trusts an old key for {}; run `lanpf revoke {}` there, then retry this grant",
                         old.name, old.name
                     ),
                     ExitCode::AuthorizationFailed,
@@ -829,7 +829,7 @@ impl Daemon {
                 return Err(ipc_err(
                     ExitCode::AuthorizationFailed,
                     format!(
-                        "{} has a new public key; run `lanpf peer grant --force` on this device first",
+                        "{} has a new public key; run `lanpf grant --force` on this device first",
                         old.name
                     ),
                 ));
@@ -881,7 +881,7 @@ impl Daemon {
                         .map(|err| format!(": {err:#}"))
                         .unwrap_or_default();
                     format!(
-                        "cannot reach {display} [{id}]{detail}; if it is reachable, the exposing device must run `lanpf peer grant` for this device"
+                        "cannot reach {display} [{id}]{detail}; if it is reachable, the exposing device must run `lanpf grant` for this device"
                     )
                 };
                 return Err(ipc_err(ExitCode::NotAuthorizedOrOffline, message));
@@ -891,7 +891,7 @@ impl Daemon {
     }
 
     // ------------------------------------------------------------------
-    // `peer list` / `peer revoke` / `peer set-address`
+    // `lanpf peers` / `lanpf revoke` / `lanpf set-address`
     // ------------------------------------------------------------------
 
     pub fn peer_list_json(&self) -> Result<serde_json::Value, IpcError> {

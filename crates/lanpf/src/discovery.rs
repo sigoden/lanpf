@@ -1,7 +1,7 @@
 //! mDNS discovery: advertise `_lanpf._tcp.local.` and maintain a cache of
 //! discovered devices.
 //!
-//! If mDNS is blocked by a firewall, manual `lanpf peer grant <ip>[:port]` remains
+//! If mDNS is blocked by a firewall, manual `lanpf grant <ip>[:port]` remains
 //! the primary fallback.
 
 use anyhow::{Context, Result};
@@ -284,7 +284,7 @@ impl Discovery {
         peers
     }
 
-    /// Drop a cached peer, e.g. after `lanpf peer set-address` so the explicit
+    /// Drop a cached peer, e.g. after `lanpf set-address` so the explicit
     /// address wins over a stale mDNS result.
     pub fn forget(&self, uuid: Uuid) {
         self.cache.write().unwrap().remove(&uuid);

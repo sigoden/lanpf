@@ -211,7 +211,7 @@ pub enum ControlMessage {
     },
     /// Exposure policy and the effective port list. `Inventory` remains the
     /// set of currently listening, exposed ports used for rule state; this
-    /// message drives `lanpf remote` and lets a whitelist entry exist before
+    /// message drives forwarding policy checks and lets a whitelist entry exist before
     /// the service starts listening.
     Exposure {
         mode: ExposeMode,

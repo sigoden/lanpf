@@ -876,7 +876,6 @@ dependencies = [
  "anyhow",
  "ed25519-dalek",
  "hex",
- "lanpf-core",
  "rand 0.8.8",
  "rcgen",
  "rustls",

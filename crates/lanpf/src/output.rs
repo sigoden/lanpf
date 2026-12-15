@@ -39,28 +39,3 @@ pub fn print_table(headers: &[&str], rows: &[Vec<String>]) {
         println!("{}", line.trim_end());
     }
 }
-
-/// Render `Vec<u16>` as `3000,3001` (empty becomes `-`).
-pub fn join_ports(ports: &[u16]) -> String {
-    if ports.is_empty() {
-        "-".into()
-    } else {
-        ports
-            .iter()
-            .map(|p| p.to_string())
-            .collect::<Vec<_>>()
-            .join(",")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn joins_ports() {
-        assert_eq!(join_ports(&[]), "-");
-        assert_eq!(join_ports(&[3000]), "3000");
-        assert_eq!(join_ports(&[3000, 3001]), "3000,3001");
-    }
-}

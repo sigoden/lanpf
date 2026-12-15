@@ -11,41 +11,42 @@
 
 ## Discovery and authorization
 
-- mDNS may be blocked by firewalls, AP client isolation, VPNs or the macOS 15+ "Local Network" permission; fall back to `lanpf peer grant <ip>[:port]`.
-- Interactive `peer grant` needs at least one discovered device; without mDNS, pass the address explicitly.
+- mDNS may be blocked by firewalls, AP client isolation, VPNs or the macOS 15+ "Local Network" permission; fall back to `lanpf grant <ip>[:port]`.
+- Interactive `lanpf grant` without a selector needs at least one discovered device; without mDNS, pass the address explicitly.
 - Discovered name, UUID and key come from the mDNS TXT record and are unauthenticated until the grant handshake; a forged record can still show an attacker under a chosen name. Manual addresses are trust-on-first-use; verify the printed fingerprint if the LAN is not trusted.
 - The target must be online to be granted (it must run `lanpf serve`).
 - The grant is one-way; authorize the other direction separately if needed.
 - IPv6 link-local addresses need a scope id (`fe80::1%eth0`), and the `%` form is not parsed; prefer IPv4 or global IPv6.
+- `lanpf peers` lists this machine's authorized devices; offline entries are kept and marked `offline` (online entries sort first).
 
 ## Exposure
 
 - Exposure is machine-wide, not per device.
-- The whitelist does not bind a service; a whitelisted port becomes reachable when something listens on it.
-- In all mode only currently listening ports can be listed; later listeners are exposed automatically but cannot be shown in advance.
-- The agent port and local forwarding listeners are never exposed.
-- `lanpf inbound` shows only ports currently forwarded by other devices, not the exposure policy; edit the whitelist in `config.toml`.
+- The whitelist does not bind a service; a whitelisted port becomes reachable when something listens on it, and a forward can be created before that as `target_gone`.
+- In all mode any non-agent target port is accepted for a forwarding rule, even before a service listens; in whitelist mode only ports covered by the configured entries or ranges are accepted.
+- The agent port and local forwarding listeners are never exposed or valid forwarding targets.
+- There is no public command to browse local ports, remote exposure lists or inbound references; edit `agent.expose_ports` in `config.toml` to change exposure.
 
 ## Sessions and forwarding
 
 - TCP only; no UDP, multi-hop, NAT traversal or public relay.
-- The target must be in the server's exposure view. A non-listening whitelisted target creates a `target_gone` rule that becomes active when the service starts.
+- The target must pass the server's exposure policy. A non-listening target in all mode or a covered whitelist target creates a `target_gone` rule that becomes active when the service starts; actual connections still require a Native listener on the serving side.
 - Forwarding listeners are forced to `127.0.0.1`.
-- While the peer is offline the listener stays in place but new connections close immediately; they resume when the peer returns.
+- While the peer is offline the listener stays in place but new connections close immediately; they resume when the peer returns. `lanpf ports` shows such rules as `peer_offline`.
 - `PEER` (`<name>@<address>`) is a per-command view built from mDNS, the stored address and the hostname from the last authenticated hello; the UUID is the identity.
-- The daemon updates stored addresses from successful dials, mDNS, inbound sessions and `peer set-address`, and re-advertises within about 60 seconds of a network change. Re-advertising briefly removes the device from `scan`; sessions and rules are unaffected.
-- Selectors accept a full UUID, a unique short prefix, a unique name, the current `name@address`, and a bare address; an ambiguous match exits 2 with the candidates.
-- Rules exist only on the consumer side; the exposing side is read-only apart from `inbound` references.
+- The daemon updates stored addresses from successful dials, mDNS, inbound sessions and `lanpf set-address`, and re-advertises within about 60 seconds of a network change. Re-advertising briefly removes the device from mDNS discovery; sessions and rules are unaffected.
+- Selectors accept a full UUID, a unique short prefix, a unique name, the current `name@address`, and a bare address; an ambiguous match exits 2 with the candidates. `lanpf unforward` resolves selectors offline without dialing.
+- Rules exist only on the consumer side; the exposing side keeps internal inbound references for lifecycle cleanup.
 - A pure consumer always dials; the UUID dialer election applies only when both sides have authorized each other.
 - A session carries at most `agent.max_streams` streams (default 256, maximum 511), opens at most `agent.max_new_streams_per_sec` per direction per second (default 100), and closes a stream idle for 30 minutes. When the stream limit is reached, the least recently active stream that has been idle for at least two minutes is closed to make room.
-- One rule per listening port by default; `--listen 0` lets the OS pick a free loopback port.
+- One rule per `(peer, target_port)`; one rule per local listening port; `:0` as the local port lets the OS pick a free loopback port. `lanpf ports` includes `active`, `peer_offline`, `target_gone` and `listen_error` rules.
 - Both sides must allow inbound traffic on the agent port, or dialing fails in both directions.
 - Revoking does not notify the consumer; its known-server record stays and reports offline until a later grant.
 - A session is shared by both directions; revoking one direction drops it, and the other recovers on the next dial if still authorized.
 
 ## Permissions and low ports
 
-- Linux/macOS: a user process cannot listen on `<1024`; `forward add --listen 80` exits 7. Windows usually allows it.
+- Linux/macOS: a user process cannot listen on `<1024`; `lanpf forward <peer> 8080:80` exits 7. Windows usually allows it.
 - Native low ports can still be exposed and used as forwarding targets.
 
 ## Security

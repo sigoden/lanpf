@@ -4,15 +4,18 @@
 
 use lanpf_core::frame::{read_json, write_json};
 use lanpf_core::ipc::*;
-use lanpf_core::protocol::{ExposeMode, PortRange, RuleState};
+use lanpf_core::protocol::RuleState;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command as StdCommand, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::net::UnixStream;
+use uuid::Uuid;
 
 fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_lanpf"))
@@ -87,6 +90,10 @@ impl Node {
         self.home.path().join("run/ctl.sock")
     }
 
+    fn db_path(&self) -> PathBuf {
+        self.home.path().join("data/lanpf.db")
+    }
+
     /// Every daemon log this node has written, for failure messages.
     fn logs(&self) -> String {
         let mut names = std::fs::read_dir(self.home.path())
@@ -146,8 +153,8 @@ impl Node {
         self.call_ok(Command::Status).await
     }
 
-    async fn device_id(&self) -> String {
-        self.status().await.device_id.to_string()
+    async fn device_id(&self) -> Uuid {
+        self.status().await.device_id
     }
 
     async fn wait_online(&self, count: usize) {
@@ -166,20 +173,89 @@ impl Node {
         }
     }
 
-    /// Wait until a restored rule is active again: the state stays
-    /// `PeerOffline` until the peer has sent its inventory over the new
-    /// session, which happens after the session itself is online.
-    async fn wait_rule_active(&self, local_port: u16) {
+    async fn wait_offline(&self) {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            let forwards: ForwardListResult = self.call_ok(Command::ForwardList).await;
-            let rule = forwards.forwards.iter().find(|r| r.local == local_port);
-            if rule.is_some_and(|rule| rule.state == RuleState::Active) {
+            let status = self.status().await;
+            if status.online == 0 {
                 return;
             }
             assert!(
                 Instant::now() < deadline,
-                "rule on local port {local_port} did not become active: {rule:?}\n{}",
+                "timed out waiting for sessions to drop: {status:?}\n{}",
+                self.logs(),
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn wait_rule_state(&self, local_port: u16, expected: RuleState) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let forwards: ForwardListResult = self.call_ok(Command::ForwardList).await;
+            let rule = forwards.forwards.iter().find(|r| r.local == local_port);
+            if rule.is_some_and(|rule| rule.state == expected) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "rule on local port {local_port} did not become {expected}: {rule:?}\n{}",
+                self.logs(),
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn wait_rule_error_contains(&self, local_port: u16, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let forwards: ForwardListResult = self.call_ok(Command::ForwardList).await;
+            let rule = forwards.forwards.iter().find(|r| r.local == local_port);
+            if rule.is_some_and(|rule| {
+                rule.error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(needle))
+            }) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "rule on local port {local_port} error did not contain `{needle}`: {rule:?}\n{}",
+                self.logs(),
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn wait_inbound(&self, target_port: u16, listen_port: u16, present: bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let rows = inbound_rows(self);
+            let found = rows
+                .iter()
+                .any(|(_, target, listen)| *target == target_port && *listen == listen_port);
+            if found == present {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "inbound target {target_port} local {listen_port} present={present} not reached: {rows:?}\n{}",
+                self.logs(),
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn wait_inbound_empty(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let rows = inbound_rows(self);
+            if rows.is_empty() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "inbound references were not cleaned up: {rows:?}\n{}",
                 self.logs(),
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -200,6 +276,38 @@ impl Drop for Node {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Read server-side inbound references straight from the daemon database.
+fn inbound_rows(node: &Node) -> Vec<(String, u16, u16)> {
+    let conn = rusqlite::Connection::open(node.db_path()).expect("open daemon db");
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT peer_id, target_port, peer_listen_port FROM inbound_ref")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u16>(1)?,
+                row.get::<_, u16>(2)?,
+            ))
+        })
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    rows
+}
+
+fn stored_peer_addr(node: &Node, id: Uuid) -> Option<String> {
+    let conn = rusqlite::Connection::open(node.db_path()).expect("open daemon db");
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    conn.query_row(
+        "SELECT last_addr FROM peer WHERE device_id = ?1",
+        [id.to_string()],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .unwrap()
 }
 
 /// Grant the first node access on the second node, then return the second
@@ -237,22 +345,67 @@ fn start_echo_server_on(port: u16) {
 fn spawn_echo_listener(listener: TcpListener) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 4096];
-                loop {
-                    match stream.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if stream.write_all(&buf[..n]).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
+            let Ok(stream) = stream else { continue };
+            spawn_echo_stream(stream);
         }
     });
+}
+
+fn spawn_echo_stream(mut stream: TcpStream) {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if stream.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+struct EchoHandle {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for EchoHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Echo server that can be stopped, to exercise target_gone transitions.
+fn start_stoppable_echo_on(port: u16) -> EchoHandle {
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let thread = std::thread::spawn(move || {
+        while !stop_thread.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).ok();
+                    stream.set_nodelay(true).ok();
+                    spawn_echo_stream(stream);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    EchoHandle {
+        stop,
+        thread: Some(thread),
+    }
 }
 
 fn echo_roundtrip(port: u16, payload: &[u8]) -> Vec<u8> {
@@ -294,26 +447,23 @@ async fn pair_forward_and_remove() {
         b"hello lanpf".to_vec()
     );
 
-    // `lanpf remote` shows the forwarded column.
-    let remote: RemoteResult = a.call_ok(Command::Remote { peer: Some(peer) }).await;
-    assert_eq!(remote.peers.len(), 1);
-    let row = remote.peers[0]
-        .ports
+    let list: ForwardListResult = a.call_ok(Command::ForwardList).await;
+    let rule = list
+        .forwards
         .iter()
-        .find(|p| p.port == echo_port)
-        .expect("target port listed");
-    assert_eq!(row.forwarded, vec![listen_port]);
+        .find(|r| r.local == listen_port)
+        .expect("rule listed");
+    assert_eq!(rule.peer_id, b.device_id().await);
+    assert_eq!(rule.target, echo_port);
 
     // The serving side sees the inbound reference.
-    let inbound: InboundResult = b.call_ok(Command::Inbound).await;
-    assert!(inbound
-        .inbound
-        .iter()
-        .any(|i| i.my_port == echo_port && i.peer_listen == listen_port && i.online));
+    b.wait_inbound(echo_port, listen_port, true).await;
 
     let removed: ForwardRemoveResult = a
-        .call_ok(Command::ForwardRemove {
-            local_port: listen_port,
+        .call_ok(Command::ForwardRemoveTarget {
+            peer: peer.clone(),
+            target_port: echo_port,
+            local_port: None,
         })
         .await;
     assert_eq!(removed.removed, listen_port);
@@ -323,8 +473,7 @@ async fn pair_forward_and_remove() {
         "listener should be closed after removal"
     );
 
-    let inbound: InboundResult = b.call_ok(Command::Inbound).await;
-    assert!(inbound.inbound.iter().all(|i| i.peer_listen != listen_port));
+    b.wait_inbound(echo_port, listen_port, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -333,75 +482,261 @@ async fn forward_add_auto_listen_port() {
     let b = Node::start().await;
     let peer = pair(&a, &b).await;
     a.wait_online(1).await;
-    let echo_port = start_echo_server();
+    let echo_one = start_echo_server();
+    let echo_two = start_echo_server();
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     // Exercise clap, IPC and the daemon's automatic bind through the CLI.
-    let output = a.cli(&[
-        "forward",
-        "add",
-        &peer,
-        &echo_port.to_string(),
-        "--listen",
-        "0",
-        "--json",
-    ]);
+    let spec = format!("{echo_one}:0");
+    let output = a.cli(&["forward", &peer, &spec, "--json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    let first: ForwardAddResult = serde_json::from_slice(&output.stdout).unwrap();
-    assert_ne!(first.local, 0);
-    assert_ne!(first.local, a.port);
-    assert!(first.local >= 1024, "unexpected port {}", first.local);
-    assert_eq!(first.target, echo_port);
-    assert_eq!(first.state, RuleState::Active);
+    let batch: ForwardBatchResult = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(batch.schema, 2);
+    assert_eq!(batch.results.len(), 1);
+    let first = &batch.results[0];
+    assert!(first.ok);
+    let first_local = first.local.expect("local port");
+    assert_ne!(first_local, 0);
+    assert_ne!(first_local, a.port);
+    assert!(first_local >= 1024, "unexpected port {first_local}");
+    assert_eq!(first.target, echo_one);
+    assert_eq!(first.state, Some(RuleState::Active));
     assert_eq!(
-        echo_roundtrip(first.local, b"auto one"),
+        echo_roundtrip(first_local, b"auto one"),
         b"auto one".to_vec()
     );
 
-    // A second automatic rule must get a different port and serve traffic too.
+    // A second automatic rule for another target gets a different port and
+    // serves traffic too.
     let second: ForwardAddResult = a
         .call_ok(Command::ForwardAdd {
-            peer,
-            target_port: echo_port,
+            peer: peer.clone(),
+            target_port: echo_two,
             listen: Some(0),
         })
         .await;
-    assert_ne!(second.local, first.local);
+    assert_ne!(second.local, first_local);
     assert_ne!(second.local, 0);
     assert_eq!(
         echo_roundtrip(second.local, b"auto two"),
         b"auto two".to_vec()
     );
     assert_eq!(
-        echo_roundtrip(first.local, b"still one"),
+        echo_roundtrip(first_local, b"still one"),
         b"still one".to_vec()
     );
 
     let list: ForwardListResult = a.call_ok(Command::ForwardList).await;
-    for port in [first.local, second.local] {
+    for (port, target) in [(first_local, echo_one), (second.local, echo_two)] {
         let rule = list
             .forwards
             .iter()
             .find(|f| f.local == port)
             .unwrap_or_else(|| panic!("missing rule for auto port {port}"));
-        assert_eq!(rule.target, echo_port);
+        assert_eq!(rule.target, target);
     }
 
-    // The chosen port is the rule ID used for removal.
     let removed: ForwardRemoveResult = a
-        .call_ok(Command::ForwardRemove {
-            local_port: first.local,
+        .call_ok(Command::ForwardRemoveTarget {
+            peer,
+            target_port: echo_one,
+            local_port: None,
         })
         .await;
-    assert_eq!(removed.removed, first.local);
+    assert_eq!(removed.removed, first_local);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
-        TcpStream::connect(("127.0.0.1", first.local)).is_err(),
+        TcpStream::connect(("127.0.0.1", first_local)).is_err(),
         "auto listener should be closed after removal"
     );
     let list: ForwardListResult = a.call_ok(Command::ForwardList).await;
-    assert!(list.forwards.iter().all(|f| f.local != first.local));
+    assert!(list.forwards.iter().all(|f| f.local != first_local));
     assert!(list.forwards.iter().any(|f| f.local == second.local));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forward_allows_non_listening_target_and_tracks_states() {
+    let a = Node::start().await;
+    let b = Node::start().await;
+    let peer = pair(&a, &b).await;
+    a.wait_online(1).await;
+
+    let target = free_port();
+    let local = free_port();
+    let add: ForwardAddResult = a
+        .call_ok(Command::ForwardAdd {
+            peer: peer.clone(),
+            target_port: target,
+            listen: Some(local),
+        })
+        .await;
+    assert_eq!(add.state, RuleState::TargetGone);
+
+    let list: ForwardListResult = a.call_ok(Command::ForwardList).await;
+    let rule = list.forwards.iter().find(|f| f.local == local).unwrap();
+    assert_eq!(rule.state, RuleState::TargetGone);
+    assert!(rule
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("not listening")));
+
+    let text = a.cli(&["ports"]);
+    assert!(text.status.success(), "{text:?}");
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(stdout.contains("target_gone"), "{stdout}");
+    assert!(stdout.contains("listening on the peer"), "{stdout}");
+
+    // Start the target: the pre-created rule becomes active.
+    let echo = start_stoppable_echo_on(target);
+    a.wait_rule_state(local, RuleState::Active).await;
+    assert_eq!(
+        echo_roundtrip(local, b"started later"),
+        b"started later".to_vec()
+    );
+
+    // Stop the target: active -> target_gone.
+    drop(echo);
+    a.wait_rule_state(local, RuleState::TargetGone).await;
+
+    // Stop the peer: target_gone -> peer_offline.
+    drop(b);
+    a.wait_offline().await;
+    a.wait_rule_state(local, RuleState::PeerOffline).await;
+
+    let json = a.cli(&["ports", "--json"]);
+    assert!(json.status.success(), "{json:?}");
+    let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["schema"], 2);
+    assert_eq!(value["forwards"][0]["state"], "peer_offline");
+    assert_eq!(value["forwards"][0]["local"], local);
+
+    let text = a.cli(&["ports"]);
+    assert!(text.status.success(), "{text:?}");
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(stdout.contains("peer_offline"), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forward_rejects_duplicate_peer_target() {
+    let a = Node::start().await;
+    let b = Node::start().await;
+    let peer = pair(&a, &b).await;
+    a.wait_online(1).await;
+    let echo_port = start_echo_server();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let local_one = free_port();
+    let local_two = free_port();
+    let add: ForwardAddResult = a
+        .call_ok(Command::ForwardAdd {
+            peer: peer.clone(),
+            target_port: echo_port,
+            listen: Some(local_one),
+        })
+        .await;
+    assert_eq!(add.local, local_one);
+
+    // The same target mapped to another local port is rejected, naming the
+    // existing local listener.
+    let err = a
+        .call_err(Command::ForwardAdd {
+            peer: peer.clone(),
+            target_port: echo_port,
+            listen: Some(local_two),
+        })
+        .await;
+    assert_eq!(err.code, 5, "{err:?}");
+    assert!(err.message.contains(&local_one.to_string()), "{err:?}");
+
+    let list: ForwardListResult = a.call_ok(Command::ForwardList).await;
+    assert_eq!(list.forwards.len(), 1);
+    assert_eq!(list.forwards[0].local, local_one);
+
+    // An explicit local port that does not match the rule is not found.
+    let err = a
+        .call_err(Command::ForwardRemoveTarget {
+            peer: peer.clone(),
+            target_port: echo_port,
+            local_port: Some(local_two),
+        })
+        .await;
+    assert_eq!(err.code, 3, "{err:?}");
+    assert!(err.message.contains(&local_two.to_string()), "{err:?}");
+
+    // Matching the explicit local port removes the rule.
+    let removed: ForwardRemoveResult = a
+        .call_ok(Command::ForwardRemoveTarget {
+            peer,
+            target_port: echo_port,
+            local_port: Some(local_one),
+        })
+        .await;
+    assert_eq!(removed.removed, local_one);
+    let list: ForwardListResult = a.call_ok(Command::ForwardList).await;
+    assert!(list.forwards.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forward_batch_reports_item_results_and_first_failure() {
+    let a = Node::start().await;
+    let b = Node::start().await;
+    let peer = pair(&a, &b).await;
+    a.wait_online(1).await;
+    let echo_one = start_echo_server();
+    let echo_two = start_echo_server();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Text mode: first item fails on a local bind conflict, second still
+    // succeeds, and the exit code is the first failure's code.
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port();
+    let local_ok = free_port();
+    let bad_spec = format!("{echo_one}:{occupied_port}");
+    let ok_spec = format!("{echo_two}:{local_ok}");
+    let output = a.cli(&["forward", &peer, &bad_spec, &ok_spec]);
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains(&format!("created {local_ok} ->")),
+        "{stdout}"
+    );
+    assert!(stderr.contains("failed to forward"), "{stderr}");
+    assert!(stderr.contains(&bad_spec), "{stderr}");
+    drop(occupied);
+
+    let list: ForwardListResult = a.call_ok(Command::ForwardList).await;
+    assert_eq!(list.forwards.len(), 1);
+    assert_eq!(list.forwards[0].local, local_ok);
+    assert_eq!(list.forwards[0].target, echo_two);
+
+    // JSON mode: an agent-port rejection does not stop a later item, and the
+    // output carries per-item results.
+    let local_two = free_port();
+    let agent_spec = format!("{}:{}", b.port, free_port());
+    let ok_spec_two = format!("{echo_one}:{local_two}");
+    let output = a.cli(&["forward", &peer, &agent_spec, &ok_spec_two, "--json"]);
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    let batch: ForwardBatchResult = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(batch.schema, 2);
+    assert_eq!(batch.results.len(), 2);
+    assert!(!batch.results[0].ok);
+    assert_eq!(batch.results[0].code, Some(8));
+    assert_eq!(batch.results[0].target, b.port);
+    assert!(batch.results[0].local.is_none());
+    assert!(batch.results[0]
+        .message
+        .as_deref()
+        .is_some_and(|m| m.contains("agent port")));
+    assert!(batch.results[1].ok);
+    assert_eq!(batch.results[1].target, echo_one);
+    assert_eq!(batch.results[1].local, Some(local_two));
+    assert_eq!(batch.results[1].state, Some(RuleState::Active));
+    assert!(batch.results[1].code.is_none());
+    assert!(batch.results[1].message.is_none());
+
+    let list: ForwardListResult = a.call_ok(Command::ForwardList).await;
+    assert_eq!(list.forwards.len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -513,21 +848,15 @@ async fn cli_reports_documented_exit_codes() {
     assert_eq!(a.cli(&["peer", "add"]).status.code(), Some(2));
     assert_eq!(a.cli(&["peer", "wait"]).status.code(), Some(2));
 
-    // No known server: the hint must name the two commands that can change
-    // that state, not a read-only scan that cannot create a server record.
-    let empty = a.cli(&["remote"]);
-    assert_eq!(empty.status.code(), Some(4), "{empty:?}");
-    let stderr = String::from_utf8_lossy(&empty.stderr);
-    assert!(stderr.contains("lanpf remote <ip>"), "{stderr}");
-    assert!(!stderr.contains("`lanpf scan`"), "{stderr}");
-
     // A malformed selector is a usage error, not "device not found".
-    assert_eq!(a.cli(&["remote", ""]).status.code(), Some(2));
+    assert_eq!(a.cli(&["forward", "", "3000"]).status.code(), Some(2));
 
     // A consumer that has not been granted access is rejected.
     let not_granted = a
-        .call_err(Command::Remote {
-            peer: Some(format!("127.0.0.1:{}", b.port)),
+        .call_err(Command::ForwardAdd {
+            peer: format!("127.0.0.1:{}", b.port),
+            target_port: 3000,
+            listen: Some(0),
         })
         .await;
     assert_eq!(not_granted.code, 4, "{not_granted:?}");
@@ -537,7 +866,7 @@ async fn cli_reports_documented_exit_codes() {
     let echo_port = start_echo_server();
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    // Port 0 is only special for --listen; a target port of 0 stays invalid.
+    // Port 0 is rejected for the target port (only a local port may be 0).
     let err = a
         .call_err(Command::ForwardAdd {
             peer: peer.clone(),
@@ -557,16 +886,16 @@ async fn cli_reports_documented_exit_codes() {
         .await;
     assert_eq!(err.code, 4);
 
-    // Port not listening on the peer.
-    let closed_port = free_port();
+    // The peer's agent port is never exposed, even in all mode.
     let err = a
         .call_err(Command::ForwardAdd {
             peer: peer.clone(),
-            target_port: closed_port,
+            target_port: b.port,
             listen: Some(free_port()),
         })
         .await;
-    assert_eq!(err.code, 8);
+    assert_eq!(err.code, 8, "{err:?}");
+    assert!(err.message.contains("agent port"), "{err:?}");
 
     // Listen conflict: occupy a local port first.
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -585,7 +914,7 @@ async fn cli_reports_documented_exit_codes() {
     if unsafe { libc::geteuid() } != 0 {
         let err = a
             .call_err(Command::ForwardAdd {
-                peer,
+                peer: peer.clone(),
                 target_port: echo_port,
                 listen: Some(80),
             })
@@ -593,7 +922,7 @@ async fn cli_reports_documented_exit_codes() {
         assert_eq!(err.code, 7);
     }
 
-    // `remote` with all peers offline returns 4.
+    // A forward to an offline peer exits 4 with the current command hints.
     let b_socket = b.socket();
     drop(b);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -601,39 +930,37 @@ async fn cli_reports_documented_exit_codes() {
         assert!(Instant::now() < deadline, "peer daemon did not stop");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while a.status().await.online > 0 {
-        assert!(Instant::now() < deadline, "session did not drop");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let remote = a.cli(&["remote"]);
-    assert_eq!(remote.status.code(), Some(4), "{remote:?}");
+    a.wait_offline().await;
+    let offline = a.cli(&["forward", &peer, &format!("{echo_port}:{}", free_port())]);
+    assert!(!offline.status.success(), "{offline:?}");
+    let stderr = String::from_utf8_lossy(&offline.stderr);
+    assert!(stderr.contains("lanpf grant"), "{stderr}");
+    assert!(!stderr.contains("lanpf peer grant"), "{stderr}");
+    assert!(!stderr.contains("lanpf remote"), "{stderr}");
+    assert!(!stderr.contains("`lanpf scan`"), "{stderr}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn json_outputs_and_single_instance() {
     let a = Node::start().await;
 
-    let local = a.cli(&["local", "--json"]);
-    assert!(local.status.success());
-    let value: serde_json::Value = serde_json::from_slice(&local.stdout).expect("valid json");
+    let peers = a.cli(&["peers", "--json"]);
+    assert!(peers.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&peers.stdout).expect("valid json");
     assert_eq!(value["schema"], 2);
-    assert!(value["ports"].is_array());
+    assert!(value["peers"].is_array());
 
-    let scan = a.cli(&["scan", "--timeout", "100ms", "--json"]);
-    assert!(scan.status.success());
-    let value: serde_json::Value = serde_json::from_slice(&scan.stdout).expect("valid json");
+    let ports = a.cli(&["ports", "--json"]);
+    assert!(ports.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&ports.stdout).unwrap();
     assert_eq!(value["schema"], 2);
+    assert!(value["forwards"].is_array());
 
-    let forwards = a.cli(&["forward", "list", "--json"]);
-    assert!(forwards.status.success());
-    let value: serde_json::Value = serde_json::from_slice(&forwards.stdout).unwrap();
+    let status = a.cli(&["daemon", "status", "--json"]);
+    assert!(status.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(value["schema"], 2);
-
-    let inbound = a.cli(&["inbound", "--json"]);
-    assert!(inbound.status.success());
-    let value: serde_json::Value = serde_json::from_slice(&inbound.stdout).unwrap();
-    assert_eq!(value["schema"], 2);
+    assert!(value["pid"].is_number());
 
     // A second `serve` must detect the running instance and exit 0.
     let second = a.cli(&["serve"]);
@@ -690,7 +1017,7 @@ async fn rules_survive_daemon_restart() {
     let forwards: ForwardListResult = a.call_ok(Command::ForwardList).await;
     assert_eq!(forwards.forwards.len(), 1);
     assert_eq!(forwards.forwards[0].local, listen_port);
-    a.wait_rule_active(listen_port).await;
+    a.wait_rule_state(listen_port, RuleState::Active).await;
     assert_eq!(
         echo_roundtrip(listen_port, b"after restart"),
         b"after restart".to_vec()
@@ -703,43 +1030,37 @@ async fn peer_set_address_updates_the_record() {
     let b = Node::start().await;
     let peer = pair(&a, &b).await;
     a.wait_online(1).await;
-    let remote: RemoteResult = a.call_ok(Command::Remote { peer: None }).await;
-    let entry = remote.peers[0].clone();
-    let peer_name = entry.name.clone();
+    let b_status = b.status().await;
+    let b_id = b_status.device_id;
+    let peer_name = b_status
+        .device
+        .split('@')
+        .next()
+        .expect("device name")
+        .to_string();
 
     // Repoint the server at a port that is not listening and check the CLI
     // reports the stored address while the current session stays up.
     let wrong_port = free_port();
     let wrong = format!("127.0.0.1:{wrong_port}");
-    let output = a.cli(&["peer", "set-address", &peer, &wrong, "--json"]);
+    let output = a.cli(&["set-address", &peer, &wrong, "--json"]);
     assert!(output.status.success(), "{output:?}");
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid json");
     assert_eq!(value["schema"], 2);
     assert_eq!(value["address"], wrong);
     assert_eq!(value["online"], true);
+    assert_eq!(stored_peer_addr(&a, b_id).as_deref(), Some(wrong.as_str()));
 
-    let remote: RemoteResult = a
-        .call_ok(Command::Remote {
-            peer: Some(peer_name.clone()),
-        })
-        .await;
-    assert_eq!(remote.peers[0].port, wrong_port);
-
-    // Put the real address back.
+    // Put the real address back using the device name.
     let good = format!("127.0.0.1:{}", b.port);
-    let output = a.cli(&["peer", "set-address", &peer_name, &good]);
+    let output = a.cli(&["set-address", &peer_name, &good]);
     assert!(output.status.success(), "{output:?}");
-    let remote: RemoteResult = a
-        .call_ok(Command::Remote {
-            peer: Some(peer_name.clone()),
-        })
-        .await;
-    assert_eq!(remote.peers[0].port, b.port);
+    assert_eq!(stored_peer_addr(&a, b_id).as_deref(), Some(good.as_str()));
 
     // Names are not addresses, and an unknown peer is exit code 3.
-    let bad = a.cli(&["peer", "set-address", &peer_name, "lanpf.local"]);
+    let bad = a.cli(&["set-address", &peer_name, "lanpf.local"]);
     assert_eq!(bad.status.code(), Some(2), "{bad:?}");
-    let missing = a.cli(&["peer", "set-address", "nobody", "127.0.0.1"]);
+    let missing = a.cli(&["set-address", "nobody", "127.0.0.1"]);
     assert_eq!(missing.status.code(), Some(3), "{missing:?}");
 }
 
@@ -755,45 +1076,73 @@ async fn peer_list_and_selector_forms() {
     let allowed: PeerListResult = b.call_ok(Command::PeerList).await;
     assert_eq!(allowed.peers.len(), 1);
     assert_eq!(allowed.peers[0].port, a.port);
+    assert!(allowed.peers[0].online);
     let consumer: PeerListResult = a.call_ok(Command::PeerList).await;
     assert!(consumer.peers.is_empty());
 
-    let remote: RemoteResult = a.call_ok(Command::Remote { peer: None }).await;
-    let entry = &remote.peers[0];
-    assert_eq!(entry.address, "127.0.0.1");
-    assert_eq!(entry.port, b.port);
-    assert!(entry.online);
-    let full = entry.id;
-    let short = lanpf_core::short_id(full);
-
-    let text = b.cli(&["peer", "list"]);
+    let text = b.cli(&["peers"]);
     assert!(text.status.success(), "{text:?}");
     let stdout = String::from_utf8_lossy(&text.stdout);
     assert!(stdout.contains("ID"), "{stdout}");
-    assert!(stdout.contains(&a.device_id().await), "{stdout}");
+    assert!(
+        stdout.contains(&a.device_id().await.to_string()),
+        "{stdout}"
+    );
+    assert!(stdout.contains("online"), "{stdout}");
 
+    let empty = a.cli(&["peers"]);
+    assert!(empty.status.success(), "{empty:?}");
+    let stderr = String::from_utf8_lossy(&empty.stderr);
+    assert!(stderr.contains("lanpf grant"), "{stderr}");
+    assert!(!stderr.contains("lanpf peer grant"), "{stderr}");
+
+    let echo_port = start_echo_server();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let b_status = b.status().await;
+    let full = b_status.device_id;
+    let name = b_status
+        .device
+        .split('@')
+        .next()
+        .expect("device name")
+        .to_string();
     let simple = full.simple().to_string();
+    let short = lanpf_core::short_id(full);
     let selectors = vec![
         full.to_string(),
         simple.clone(),
-        short.clone(),
-        entry.name.clone(),
-        format!("{}@127.0.0.1:{}", entry.name, b.port),
+        short,
+        name.clone(),
+        format!("{name}@127.0.0.1:{}", b.port),
         format!("127.0.0.1:{}", b.port),
         simple[..4].to_string(),
     ];
     for selector in selectors {
-        let remote: RemoteResult = a
-            .call_ok(Command::Remote {
-                peer: Some(selector.clone()),
+        let local = free_port();
+        let add: ForwardAddResult = a
+            .call_ok(Command::ForwardAdd {
+                peer: selector.clone(),
+                target_port: echo_port,
+                listen: Some(local),
             })
             .await;
-        assert_eq!(remote.peers[0].id, full, "selector `{selector}`");
+        assert_eq!(add.local, local, "selector `{selector}`");
+        assert_eq!(add.state, RuleState::Active, "selector `{selector}`");
+        let removed: ForwardRemoveResult = a
+            .call_ok(Command::ForwardRemoveTarget {
+                peer: selector.clone(),
+                target_port: echo_port,
+                local_port: None,
+            })
+            .await;
+        assert_eq!(removed.removed, local, "selector `{selector}`");
     }
 
     let err = a
-        .call_err(Command::Remote {
-            peer: Some("nobody".into()),
+        .call_err(Command::ForwardAdd {
+            peer: "nobody".into(),
+            target_port: echo_port,
+            listen: Some(free_port()),
         })
         .await;
     assert_eq!(err.code, 3, "{err:?}");
@@ -808,45 +1157,83 @@ async fn duplicate_names_are_ambiguous() {
     let _ = pair(&a, &c).await;
     a.wait_online(2).await;
 
-    let remote: RemoteResult = a.call_ok(Command::Remote { peer: None }).await;
-    assert_eq!(remote.peers.len(), 2);
-    let name = remote.peers[0].name.clone();
-    assert_eq!(remote.peers[1].name, name);
+    let b_status = b.status().await;
+    let c_status = c.status().await;
+    let name = b_status
+        .device
+        .split('@')
+        .next()
+        .expect("device name")
+        .to_string();
+    assert_eq!(
+        name,
+        c_status.device.split('@').next().expect("device name")
+    );
+    let echo_port = start_echo_server();
+    tokio::time::sleep(Duration::from_millis(500)).await;
 
+    let local_b = free_port();
+    let add_b: ForwardAddResult = a
+        .call_ok(Command::ForwardAdd {
+            peer: lanpf_core::short_id(b_status.device_id),
+            target_port: echo_port,
+            listen: Some(local_b),
+        })
+        .await;
+    assert_eq!(add_b.local, local_b);
+    let local_c = free_port();
+    let add_c: ForwardAddResult = a
+        .call_ok(Command::ForwardAdd {
+            peer: format!("127.0.0.1:{}", c.port),
+            target_port: echo_port,
+            listen: Some(local_c),
+        })
+        .await;
+    assert_eq!(add_c.local, local_c);
+
+    // Ambiguous unforward by a shared name lists both candidates and the new
+    // disambiguation hint.
     let err = a
-        .call_err(Command::Remote {
-            peer: Some(name.clone()),
+        .call_err(Command::ForwardRemoveTarget {
+            peer: name,
+            target_port: echo_port,
+            local_port: None,
         })
         .await;
     assert_eq!(err.code, 2, "{err:?}");
     assert!(err.message.contains("matches 2 devices"), "{err:?}");
-    assert!(
-        err.message
-            .contains(&lanpf_core::short_id(remote.peers[0].id)),
-        "{err:?}"
-    );
+    for id in [b_status.device_id, c_status.device_id] {
+        assert!(err.message.contains(&lanpf_core::short_id(id)), "{err:?}");
+    }
+    assert!(err.message.contains("lanpf peers"), "{err:?}");
+    assert!(err.message.contains("lanpf ports"), "{err:?}");
+    assert!(!err.message.contains("lanpf remote"), "{err:?}");
+    assert!(!err.message.contains("lanpf peer list"), "{err:?}");
 
-    // The stable ID disambiguates, and so does the full address.
-    let chosen = &remote.peers[1];
-    let listed: RemoteResult = a
-        .call_ok(Command::Remote {
-            peer: Some(lanpf_core::short_id(chosen.id)),
+    // The stable ID and the full address disambiguate.
+    let removed: ForwardRemoveResult = a
+        .call_ok(Command::ForwardRemoveTarget {
+            peer: lanpf_core::short_id(b_status.device_id),
+            target_port: echo_port,
+            local_port: None,
         })
         .await;
-    assert_eq!(listed.peers[0].id, chosen.id);
-    let listed: RemoteResult = a
-        .call_ok(Command::Remote {
-            peer: Some(format!("127.0.0.1:{}", chosen.port)),
+    assert_eq!(removed.removed, local_b);
+    let removed: ForwardRemoveResult = a
+        .call_ok(Command::ForwardRemoveTarget {
+            peer: format!("127.0.0.1:{}", c.port),
+            target_port: echo_port,
+            local_port: None,
         })
         .await;
-    assert_eq!(listed.peers[0].id, chosen.id);
+    assert_eq!(removed.removed, local_c);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grant_is_one_way() {
     let a = Node::start().await;
     let b = Node::start().await;
-    let _ = pair(&a, &b).await;
+    let peer = pair(&a, &b).await;
     a.wait_online(1).await;
 
     let host_view: PeerListResult = b.call_ok(Command::PeerList).await;
@@ -855,18 +1242,28 @@ async fn grant_is_one_way() {
     let consumer_view: PeerListResult = a.call_ok(Command::PeerList).await;
     assert!(consumer_view.peers.is_empty());
 
-    let remote: RemoteResult = a.call_ok(Command::Remote { peer: None }).await;
-    assert_eq!(remote.peers.len(), 1);
-    assert_eq!(remote.peers[0].id, b.status().await.device_id);
-    assert_eq!(remote.peers[0].mode, ExposeMode::All);
-    assert!(remote.peers[0].ports.iter().all(|p| p.listening));
+    let echo_port = start_echo_server();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let local = free_port();
+    let added: ForwardAddResult = a
+        .call_ok(Command::ForwardAdd {
+            peer: peer.clone(),
+            target_port: echo_port,
+            listen: Some(local),
+        })
+        .await;
+    assert_eq!(added.state, RuleState::Active);
+    assert_eq!(
+        echo_roundtrip(local, b"consumer to host"),
+        b"consumer to host".to_vec()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_grant_names_the_granted_device() {
     let consumer = Node::start().await;
     let host = Node::start().await;
-    let output = host.cli(&["peer", "grant", &format!("127.0.0.1:{}", consumer.port)]);
+    let output = host.cli(&["grant", &format!("127.0.0.1:{}", consumer.port)]);
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -889,31 +1286,6 @@ async fn expose_whitelist_from_config_and_non_listening() {
     a.wait_online(1).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    let remote: RemoteResult = a.call_ok(Command::Remote { peer: None }).await;
-    let view = &remote.peers[0];
-    assert_eq!(view.mode, ExposeMode::Whitelist);
-    // The daemon stores and sends the whitelist sorted.
-    let mut expected_ranges = vec![PortRange::new(p1, p1), PortRange::new(p2, p2)];
-    expected_ranges.sort_unstable();
-    assert_eq!(view.ranges, expected_ranges);
-    // Only listening whitelist entries appear with details; p2 is covered by
-    // the whitelist but not listening, p3 is not in the whitelist at all.
-    let ports: Vec<u16> = view.ports.iter().map(|p| p.port).collect();
-    assert_eq!(ports, vec![p1]);
-    assert!(!ports.contains(&p2));
-    assert!(!ports.contains(&p3));
-
-    // A listening port that is also a one-port whitelist entry is listed once,
-    // not again as a range row.
-    let text = a.cli(&["remote"]);
-    let stdout = String::from_utf8_lossy(&text.stdout);
-    let p1_text = p1.to_string();
-    let rows = stdout
-        .lines()
-        .filter(|line| line.split_whitespace().nth(2) == Some(p1_text.as_str()))
-        .count();
-    assert_eq!(rows, 1, "{stdout}");
-
     // The whitelist may contain a port before it listens.
     let listen_port = free_port();
     let added: ForwardAddResult = a
@@ -926,7 +1298,8 @@ async fn expose_whitelist_from_config_and_non_listening() {
     assert_eq!(added.state, RuleState::TargetGone);
 
     // The text table must show why the rule is not active.
-    let listed = a.cli(&["forward", "list"]);
+    let listed = a.cli(&["ports"]);
+    assert!(listed.status.success(), "{listed:?}");
     let stdout = String::from_utf8_lossy(&listed.stdout);
     assert!(stdout.contains("target_gone"), "{stdout}");
     assert!(stdout.contains("ERROR"), "{stdout}");
@@ -942,46 +1315,65 @@ async fn expose_whitelist_from_config_and_non_listening() {
         .await;
     assert_eq!(err.code, 8, "{err:?}");
 
-    // Start the target; the pre-created rule becomes active and inbound
-    // appears only once the forwarding is real.
+    // A listening whitelisted port is allowed and active.
+    let listen_p1 = free_port();
+    let added: ForwardAddResult = a
+        .call_ok(Command::ForwardAdd {
+            peer: peer.clone(),
+            target_port: p1,
+            listen: Some(listen_p1),
+        })
+        .await;
+    assert_eq!(added.state, RuleState::Active);
+    assert_eq!(
+        echo_roundtrip(listen_p1, b"whitelisted"),
+        b"whitelisted".to_vec()
+    );
+
+    // Start the target; the pre-created rule becomes active and its inbound
+    // reference appears on the serving side.
     start_echo_server_on(p2);
-    tokio::time::sleep(Duration::from_millis(900)).await;
-    let list: ForwardListResult = a.call_ok(Command::ForwardList).await;
-    let rule = list
-        .forwards
-        .iter()
-        .find(|f| f.local == listen_port)
-        .expect("rule");
-    assert_eq!(rule.state, RuleState::Active);
-    let inbound: InboundResult = b.call_ok(Command::Inbound).await;
-    assert!(inbound
-        .inbound
-        .iter()
-        .any(|i| i.my_port == p2 && i.peer_listen == listen_port && i.online));
+    a.wait_rule_state(listen_port, RuleState::Active).await;
+    b.wait_inbound(p2, listen_port, true).await;
+    assert_eq!(
+        echo_roundtrip(listen_port, b"became active"),
+        b"became active".to_vec()
+    );
+
+    // Removing the rule cleans up the serving side reference.
+    let removed: ForwardRemoveResult = a
+        .call_ok(Command::ForwardRemoveTarget {
+            peer,
+            target_port: p2,
+            local_port: None,
+        })
+        .await;
+    assert_eq!(removed.removed, listen_port);
+    b.wait_inbound(p2, listen_port, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expose_range_covers_non_listening_ports() {
-    let lo = free_port();
+    let mut lo = free_port();
+    while lo <= 1024 || lo >= 60_000 {
+        lo = free_port();
+    }
     let hi = lo + 100;
     let inside_listening = lo + 10;
     let inside_not_listening = lo + 50;
+    let outside = loop {
+        let port = free_port();
+        if !(lo..=hi).contains(&port) {
+            break port;
+        }
+    };
     start_echo_server_on(inside_listening);
+    start_echo_server_on(outside);
     let a = Node::start().await;
     let b = Node::start_with_expose_ports(&[format!("{lo}-{hi}")]).await;
     let peer = pair(&a, &b).await;
     a.wait_online(1).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-
-    let remote: RemoteResult = a.call_ok(Command::Remote { peer: None }).await;
-    let view = &remote.peers[0];
-    assert_eq!(view.mode, ExposeMode::Whitelist);
-    assert_eq!(view.ranges, vec![PortRange::new(lo, hi)]);
-    // Stray listeners from other tests may fall into the range; every
-    // reported listening port must at least be whitelisted.
-    let ports: Vec<u16> = view.ports.iter().map(|p| p.port).collect();
-    assert!(ports.contains(&inside_listening), "{ports:?}");
-    assert!(ports.iter().all(|p| *p >= lo && *p <= hi), "{ports:?}");
 
     // The direct rule starts active and forwards end to end.
     let listen_direct = free_port();
@@ -1009,16 +1401,19 @@ async fn expose_range_covers_non_listening_ports() {
         .await;
     assert_eq!(added.state, RuleState::TargetGone);
 
+    // A listening target outside the whitelist is rejected.
+    let err = a
+        .call_err(Command::ForwardAdd {
+            peer: peer.clone(),
+            target_port: outside,
+            listen: Some(free_port()),
+        })
+        .await;
+    assert_eq!(err.code, 8, "{err:?}");
+
     // Start it: the rule recovers and forwarding works.
     start_echo_server_on(inside_not_listening);
-    tokio::time::sleep(Duration::from_millis(900)).await;
-    let list: ForwardListResult = a.call_ok(Command::ForwardList).await;
-    let rule = list
-        .forwards
-        .iter()
-        .find(|f| f.local == listen_future)
-        .expect("rule");
-    assert_eq!(rule.state, RuleState::Active);
+    a.wait_rule_state(listen_future, RuleState::Active).await;
     assert_eq!(
         echo_roundtrip(listen_future, b"recovered"),
         b"recovered".to_vec()
@@ -1026,7 +1421,7 @@ async fn expose_range_covers_non_listening_ports() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn forward_add_rejects_the_agent_port_inside_a_whitelist_range() {
+async fn forward_rejects_the_agent_port_inside_a_whitelist_range() {
     let a = Node::start().await;
     let b = Node::start().await;
     let peer = pair(&a, &b).await;
@@ -1036,28 +1431,46 @@ async fn forward_add_rejects_the_agent_port_inside_a_whitelist_range() {
     // would accept it; the agent port itself must still be rejected.
     let lo = b.port.saturating_sub(1);
     let hi = b.port.saturating_add(1);
+    let probe_port = loop {
+        let port = start_echo_server();
+        if port < lo || port > hi {
+            break port;
+        }
+    };
     let config = format!(
         "[agent]\nlisten = \"127.0.0.1:{}\"\nexpose_ports = [\"{lo}-{hi}\"]\n\n[discovery]\nmdns = false\n\n[inventory]\ninterval_ms = 200\n",
         b.port
     );
     std::fs::write(b.home.path().join("config/config.toml"), config).unwrap();
 
+    // Probe without creating a rule: an occupied local port yields 5 while the
+    // target is exposed (all mode) and 8 once the whitelist reloads.
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port();
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let remote: RemoteResult = a.call_ok(Command::Remote { peer: None }).await;
-        if remote.peers[0].mode == ExposeMode::Whitelist {
+        let err = a
+            .call_err(Command::ForwardAdd {
+                peer: peer.clone(),
+                target_port: probe_port,
+                listen: Some(occupied_port),
+            })
+            .await;
+        if err.code == 8 {
             break;
         }
+        assert_eq!(err.code, 5, "{err:?}");
         assert!(
             Instant::now() < deadline,
             "whitelist did not reach the consumer in time"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    drop(occupied);
 
     let err = a
         .call_err(Command::ForwardAdd {
-            peer: peer.clone(),
+            peer,
             target_port: b.port,
             listen: Some(free_port()),
         })
@@ -1067,40 +1480,58 @@ async fn forward_add_rejects_the_agent_port_inside_a_whitelist_range() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn expose_ports_hot_reload_updates_the_view() {
-    let echo_port = start_echo_server();
+async fn expose_ports_hot_reload_updates_policy() {
+    let p1 = start_echo_server();
+    let p2 = start_echo_server();
     tokio::time::sleep(Duration::from_millis(500)).await;
     let a = Node::start().await;
     let b = Node::start().await;
-    let _peer = pair(&a, &b).await;
+    let peer = pair(&a, &b).await;
     a.wait_online(1).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    // Empty whitelist: blanket mode.
-    let remote: RemoteResult = a.call_ok(Command::Remote { peer: None }).await;
-    let view = &remote.peers[0];
-    assert_eq!(view.mode, ExposeMode::All);
-    assert!(!view.ports.is_empty());
+    // Empty whitelist: blanket mode allows both listening targets.
+    let local_one = free_port();
+    let _: ForwardAddResult = a
+        .call_ok(Command::ForwardAdd {
+            peer: peer.clone(),
+            target_port: p1,
+            listen: Some(local_one),
+        })
+        .await;
+    let local_two = free_port();
+    let _: ForwardAddResult = a
+        .call_ok(Command::ForwardAdd {
+            peer: peer.clone(),
+            target_port: p2,
+            listen: Some(local_two),
+        })
+        .await;
+    a.wait_rule_state(local_one, RuleState::Active).await;
+    a.wait_rule_state(local_two, RuleState::Active).await;
 
     // Rewrite the config with a whitelist; the watcher applies it live.
     let config = format!(
         "[agent]\nlisten = \"127.0.0.1:{}\"\nexpose_ports = [\"{}\"]\n\n[discovery]\nmdns = false\n\n[inventory]\ninterval_ms = 200\n",
-        b.port, echo_port
+        b.port, p1
     );
     std::fs::write(b.home.path().join("config/config.toml"), config).unwrap();
 
+    // Before reload the duplicate-target check rejects with 5; once the
+    // whitelist arrives, the now-unexposed target is rejected with 8.
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let remote: RemoteResult = a.call_ok(Command::Remote { peer: None }).await;
-        if remote.peers[0].mode == ExposeMode::Whitelist {
-            assert_eq!(
-                remote.peers[0].ranges,
-                vec![PortRange::new(echo_port, echo_port)]
-            );
-            let ports: Vec<u16> = remote.peers[0].ports.iter().map(|p| p.port).collect();
-            assert_eq!(ports, vec![echo_port]);
+        let err = a
+            .call_err(Command::ForwardAdd {
+                peer: peer.clone(),
+                target_port: p2,
+                listen: Some(free_port()),
+            })
+            .await;
+        if err.code == 8 {
             break;
         }
+        assert_eq!(err.code, 5, "{err:?}");
         assert!(
             Instant::now() < deadline,
             "hot reload did not reach the consumer in time"
@@ -1108,19 +1539,25 @@ async fn expose_ports_hot_reload_updates_the_view() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    // The consumer can now only forward to whitelisted ports.
-    let err = a
-        .call_err(Command::ForwardAdd {
-            peer: format!("127.0.0.1:{}", b.port),
-            target_port: b.port, // the agent port is never exposed
-            listen: Some(free_port()),
-        })
-        .await;
-    assert_eq!(err.code, 8, "{err:?}");
+    // The existing rule for the no-longer-exposed target is rejected and its
+    // inbound reference is cleaned up on the serving side.
+    a.wait_rule_state(local_two, RuleState::TargetGone).await;
+    a.wait_rule_error_contains(local_two, "not exposed").await;
+    b.wait_inbound(p2, local_two, false).await;
+    assert!(inbound_rows(&b)
+        .iter()
+        .any(|(_, target, listen)| *target == p1 && *listen == local_one));
+
+    // The whitelisted rule stays active and works.
+    a.wait_rule_state(local_one, RuleState::Active).await;
+    assert_eq!(
+        echo_roundtrip(local_one, b"still exposed"),
+        b"still exposed".to_vec()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn revoke_drops_session_and_inbound() {
+async fn revoke_drops_session_and_cleans_inbound() {
     let a = Node::start().await;
     let b = Node::start().await;
     let peer = pair(&a, &b).await;
@@ -1135,6 +1572,7 @@ async fn revoke_drops_session_and_inbound() {
             listen: Some(listen_port),
         })
         .await;
+    b.wait_inbound(echo_port, listen_port, true).await;
     assert_eq!(
         echo_roundtrip(listen_port, b"before revoke"),
         b"before revoke".to_vec()
@@ -1147,42 +1585,252 @@ async fn revoke_drops_session_and_inbound() {
         .await;
     assert_eq!(revoked.revoked.len(), 1);
 
+    a.wait_offline().await;
+    b.wait_inbound_empty().await;
+    a.wait_rule_state(listen_port, RuleState::PeerOffline).await;
+
+    let err = a
+        .call_err(Command::ForwardAdd {
+            peer,
+            target_port: echo_port,
+            listen: Some(free_port()),
+        })
+        .await;
+    assert_eq!(err.code, 4, "{err:?}");
+    assert!(err.message.contains("lanpf grant"), "{err:?}");
+    assert!(!err.message.contains("lanpf peer grant"), "{err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peers_and_ports_include_offline_devices() {
+    let a = Node::start().await;
+    let b = Node::start().await;
+    let _ = pair(&a, &b).await;
+    b.wait_online(1).await;
+
+    let online: PeerListResult = b.call_ok(Command::PeerList).await;
+    assert_eq!(online.peers.len(), 1);
+    assert!(online.peers[0].online);
+    let a_id = a.device_id().await;
+    let text = b.cli(&["peers"]);
+    assert!(text.status.success(), "{text:?}");
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(stdout.contains(&a_id.to_string()), "{stdout}");
+    assert!(stdout.contains("online"), "{stdout}");
+
+    drop(a);
+    b.wait_offline().await;
+    let offline: PeerListResult = b.call_ok(Command::PeerList).await;
+    assert_eq!(offline.peers.len(), 1);
+    assert!(!offline.peers[0].online);
+    assert_eq!(offline.peers[0].id, a_id);
+
+    let text = b.cli(&["peers"]);
+    assert!(text.status.success(), "{text:?}");
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(stdout.contains(&a_id.to_string()), "{stdout}");
+    assert!(stdout.contains("offline"), "{stdout}");
+
+    let json = b.cli(&["peers", "--json"]);
+    assert!(json.status.success(), "{json:?}");
+    let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["schema"], 2);
+    assert_eq!(value["peers"][0]["online"], false);
+    assert_eq!(value["peers"][0]["id"], a_id.to_string());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unforward_works_offline_and_batches() {
+    let a = Node::start().await;
+    let b = Node::start().await;
+    let peer = pair(&a, &b).await;
+    a.wait_online(1).await;
+    let b_status = b.status().await;
+    let b_name = b_status
+        .device
+        .split('@')
+        .next()
+        .expect("device name")
+        .to_string();
+
+    let echo_one = start_echo_server();
+    let echo_two = start_echo_server();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let local_one = free_port();
+    let _: ForwardAddResult = a
+        .call_ok(Command::ForwardAdd {
+            peer: peer.clone(),
+            target_port: echo_one,
+            listen: Some(local_one),
+        })
+        .await;
+    let local_two = free_port();
+    let _: ForwardAddResult = a
+        .call_ok(Command::ForwardAdd {
+            peer: peer.clone(),
+            target_port: echo_two,
+            listen: Some(local_two),
+        })
+        .await;
+
+    // Take the peer offline; both rules stay but become peer_offline.
+    let b_socket = b.socket();
+    drop(b);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while a.status().await.online > 0 {
-        assert!(Instant::now() < deadline, "session did not drop");
+    while UnixStream::connect(&b_socket).await.is_ok() {
+        assert!(Instant::now() < deadline, "peer daemon did not stop");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let inbound: InboundResult = b.call_ok(Command::Inbound).await;
-    assert!(inbound.inbound.is_empty());
-    let err = a.call_err(Command::Remote { peer: Some(peer) }).await;
-    assert_eq!(err.code, 4, "{err:?}");
+    a.wait_offline().await;
+    a.wait_rule_state(local_one, RuleState::PeerOffline).await;
+    a.wait_rule_state(local_two, RuleState::PeerOffline).await;
+
+    // Offline by name still removes the local rule and closes its listener.
+    let output = a.cli(&["unforward", &b_name, &echo_one.to_string()]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(&format!("removed {local_one}")), "{stdout}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(TcpStream::connect(("127.0.0.1", local_one)).is_err());
+    let list: ForwardListResult = a.call_ok(Command::ForwardList).await;
+    assert_eq!(list.forwards.len(), 1);
+    assert_eq!(list.forwards[0].local, local_two);
+
+    // An explicit but non-matching local port is not found.
+    let wrong_local = free_port();
+    let output = a.cli(&["unforward", &peer, &format!("{echo_two}:{wrong_local}")]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&wrong_local.to_string()), "{stderr}");
+
+    // Batch: a missing target fails but the following existing target is
+    // still removed; the exit code is the first failure.
+    let missing = loop {
+        let port = free_port();
+        if port != echo_one && port != echo_two {
+            break port;
+        }
+    };
+    let output = a.cli(&[
+        "unforward",
+        &peer,
+        &missing.to_string(),
+        &echo_two.to_string(),
+        "--json",
+    ]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let batch: UnforwardBatchResult = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(batch.schema, 2);
+    assert_eq!(batch.results.len(), 2);
+    assert!(!batch.results[0].ok);
+    assert_eq!(batch.results[0].target, missing);
+    assert_eq!(batch.results[0].code, Some(3));
+    assert!(batch.results[0]
+        .message
+        .as_deref()
+        .is_some_and(|m| m.contains(&missing.to_string())));
+    assert!(batch.results[1].ok);
+    assert_eq!(batch.results[1].target, echo_two);
+    assert_eq!(batch.results[1].local, Some(local_two));
+    assert!(batch.results[1].code.is_none());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(TcpStream::connect(("127.0.0.1", local_two)).is_err());
+    let list: ForwardListResult = a.call_ok(Command::ForwardList).await;
+    assert!(list.forwards.is_empty());
 }
 
 #[test]
-fn cli_surface_is_noun_grouped() {
+fn cli_surface_matches_redesign() {
     let help = run_cli(&["--help"]);
     assert!(help.status.success(), "{help:?}");
     let text = String::from_utf8_lossy(&help.stdout);
-    for group in ["peer", "forward", "daemon"] {
-        assert!(text.contains(&format!("\n  {group} ")), "{text}");
+    for command in [
+        "grant",
+        "revoke",
+        "peers",
+        "forward",
+        "ports",
+        "unforward",
+        "serve",
+        "daemon",
+    ] {
+        assert!(
+            text.contains(&format!("\n  {command} ")),
+            "missing `{command}` in top-level help:\n{text}"
+        );
+    }
+    let position = |command: &str| text.find(&format!("\n  {command} ")).unwrap();
+    assert!(position("peers") < position("grant"), "{text}");
+    assert!(position("ports") < position("forward"), "{text}");
+    for removed in ["scan", "local", "remote", "inbound", "peer", "set-address"] {
+        assert!(
+            !text.contains(&format!("\n  {removed} ")),
+            "`{removed}` must not be public:\n{text}"
+        );
     }
     assert!(!text.contains("\n  pair "), "{text}");
 
-    let peer = run_cli(&["peer", "--help"]);
-    assert!(peer.status.success(), "{peer:?}");
-    let text = String::from_utf8_lossy(&peer.stdout);
-    for sub in ["list", "grant", "revoke", "set-address"] {
-        assert!(text.contains(sub), "{text}");
-    }
-    assert!(!text.contains("\n  add "), "{text}");
-    assert!(!text.contains("\n  wait "), "{text}");
-
-    let grant = run_cli(&["peer", "grant", "--help"]);
+    let grant = run_cli(&["grant", "--help"]);
     assert!(grant.status.success(), "{grant:?}");
     let text = String::from_utf8_lossy(&grant.stdout);
     for option in ["PEER", "--force", "--json"] {
         assert!(text.contains(option), "{text}");
     }
+
+    let forward = run_cli(&["forward", "--help"]);
+    assert!(forward.status.success(), "{forward:?}");
+    let text = String::from_utf8_lossy(&forward.stdout);
+    for item in ["PEER", "PORT[:LOCAL_PORT]", "--json"] {
+        assert!(text.contains(item), "{text}");
+    }
+
+    let unforward = run_cli(&["unforward", "--help"]);
+    assert!(unforward.status.success(), "{unforward:?}");
+    let text = String::from_utf8_lossy(&unforward.stdout);
+    for item in ["PEER", "PORT[:LOCAL_PORT]", "--json"] {
+        assert!(text.contains(item), "{text}");
+    }
+
+    // Hidden advanced command remains usable.
+    let set_address = run_cli(&["set-address", "--help"]);
+    assert!(set_address.status.success(), "{set_address:?}");
+    let text = String::from_utf8_lossy(&set_address.stdout);
+    for item in ["PEER", "ADDRESS"] {
+        assert!(text.contains(item), "{text}");
+    }
+
+    // Removed commands fail instead of silently mapping to new ones.
+    for args in [
+        vec!["scan"],
+        vec!["local"],
+        vec!["remote"],
+        vec!["inbound"],
+        vec!["peer", "list"],
+        vec!["peer", "grant", "x"],
+        vec!["forward", "add", "x", "3000"],
+        vec!["forward", "list"],
+        vec!["forward", "remove", "3000"],
+    ] {
+        let output = run_cli(&args);
+        assert!(
+            !output.status.success(),
+            "`lanpf {}` should fail: {output:?}",
+            args.join(" ")
+        );
+    }
+
+    // Port syntax errors are usage errors.
+    assert_eq!(
+        run_cli(&["forward", "127.0.0.1:1", "0"]).status.code(),
+        Some(2)
+    );
+    assert_eq!(
+        run_cli(&["unforward", "127.0.0.1:1", "3000:"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(run_cli(&["grant", "--json"]).status.code(), Some(2));
 
     // The old commands are gone; the whitelist moved to `agent.expose_ports`.
     assert_eq!(run_cli(&["pair", "127.0.0.1:1"]).status.code(), Some(2));

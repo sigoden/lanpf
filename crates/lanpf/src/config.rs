@@ -201,33 +201,6 @@ impl AgentConfig {
     }
 }
 
-/// Parse a human duration such as `3s`, `500ms`, `2m` or `1h`.
-pub fn parse_duration(input: &str) -> Result<Duration> {
-    let s = input.trim();
-    if s.is_empty() {
-        bail!("empty duration");
-    }
-    let (num, unit) = if let Some(v) = s.strip_suffix("ms") {
-        (v, 1e-3)
-    } else if let Some(v) = s.strip_suffix('s') {
-        (v, 1.0)
-    } else if let Some(v) = s.strip_suffix('m') {
-        (v, 60.0)
-    } else if let Some(v) = s.strip_suffix('h') {
-        (v, 3600.0)
-    } else {
-        (s, 1.0)
-    };
-    let value: f64 = num
-        .trim()
-        .parse()
-        .with_context(|| format!("invalid duration `{input}`"))?;
-    if !value.is_finite() || value < 0.0 {
-        bail!("invalid duration `{input}`");
-    }
-    Ok(Duration::from_secs_f64(value * unit))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,17 +215,6 @@ mod tests {
         assert_eq!(c.agent.max_new_streams_per_sec, 100);
         assert_eq!(c.scan_timeout(), Duration::from_secs(3));
         assert_eq!(c.inventory_interval(), Duration::from_millis(2000));
-    }
-
-    #[test]
-    fn parses_durations() {
-        assert_eq!(parse_duration("3").unwrap(), Duration::from_secs(3));
-        assert_eq!(parse_duration("3s").unwrap(), Duration::from_secs(3));
-        assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
-        assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
-        assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
-        assert!(parse_duration("abc").is_err());
-        assert!(parse_duration("-1s").is_err());
     }
 
     #[test]

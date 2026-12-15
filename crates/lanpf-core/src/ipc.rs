@@ -4,7 +4,7 @@
 //! carries an `id` which is echoed in the response.
 
 use crate::error::ExitCode;
-use crate::protocol::{ExposeMode, PortInfo, PortRange, RuleState};
+use crate::protocol::RuleState;
 use crate::JSON_SCHEMA;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,12 +24,8 @@ pub enum Command {
     /// Liveness probe used by the auto-spawn logic.
     Ping,
     Status,
-    Local,
     Scan {
         timeout_ms: u64,
-    },
-    Remote {
-        peer: Option<String>,
     },
     ForwardAdd {
         peer: String,
@@ -37,10 +33,13 @@ pub enum Command {
         listen: Option<u16>,
     },
     ForwardList,
-    ForwardRemove {
-        local_port: u16,
+    /// Remove the rule matching `peer` and `target_port`, optionally also
+    /// requiring the local listen port to equal `local_port`.
+    ForwardRemoveTarget {
+        peer: String,
+        target_port: u16,
+        local_port: Option<u16>,
     },
-    Inbound,
     /// Authorize one or more devices to connect to this machine. The grant
     /// handshake also lets the grantee learn this machine as a server.
     PeerGrant {
@@ -176,61 +175,6 @@ pub struct ScanResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LocalResult {
-    pub schema: u32,
-    pub ports: Vec<PortInfo>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RemotePort {
-    pub port: u16,
-    /// Whether the port is currently listening on the peer.
-    pub listening: bool,
-    pub bind: Vec<String>,
-    pub process: Option<String>,
-    pub user: Option<String>,
-    /// Local listen ports of rules forwarding to this remote port.
-    pub forwarded: Vec<u16>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RemotePeer {
-    pub peer: String,
-    /// Stable device UUID.
-    pub id: Uuid,
-    pub name: String,
-    pub address: String,
-    pub port: u16,
-    pub online: bool,
-    /// Exposure policy of the peer.
-    pub mode: ExposeMode,
-    /// Whitelist ranges of the peer (`agent.expose_ports`); empty in `all` mode.
-    #[serde(default)]
-    pub ranges: Vec<PortRange>,
-    /// SHA-256 of the peer's public key, hex encoded.
-    pub fingerprint: String,
-    pub ports: Vec<RemotePort>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PeerRef {
-    pub id: Uuid,
-    pub peer: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RemoteResult {
-    pub schema: u32,
-    pub peers: Vec<RemotePeer>,
-    /// Paired devices that were skipped because they are offline.
-    #[serde(default)]
-    pub offline: Vec<String>,
-    /// Same set as `offline`, with the stable IDs.
-    #[serde(default)]
-    pub offline_peers: Vec<PeerRef>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForwardInfo {
     pub local: u16,
     pub peer: String,
@@ -263,22 +207,46 @@ pub struct ForwardRemoveResult {
     pub removed: u16,
 }
 
+/// One item in a batch `forward --json` result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InboundInfo {
+pub struct ForwardBatchItem {
+    pub ok: bool,
     pub peer: String,
-    /// Stable UUID of the peer that owns the forward.
-    pub id: Uuid,
-    pub my_port: u16,
-    pub peer_listen: u16,
-    pub since: i64,
-    pub last_seen: i64,
-    pub online: bool,
+    pub target: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<RuleState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InboundResult {
+pub struct ForwardBatchResult {
     pub schema: u32,
-    pub inbound: Vec<InboundInfo>,
+    pub results: Vec<ForwardBatchItem>,
+}
+
+/// One item in a batch `unforward --json` result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnforwardBatchItem {
+    pub ok: bool,
+    pub peer: String,
+    pub target: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnforwardBatchResult {
+    pub schema: u32,
+    pub results: Vec<UnforwardBatchItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -367,20 +335,23 @@ mod tests {
         let cmds = vec![
             Command::Ping,
             Command::Status,
-            Command::Local,
             Command::Scan { timeout_ms: 3000 },
-            Command::Remote { peer: None },
-            Command::Remote {
-                peer: Some("mac-mini@192.168.8.10".into()),
-            },
             Command::ForwardAdd {
                 peer: "a@1.2.3.4".into(),
                 target_port: 3000,
                 listen: Some(3001),
             },
             Command::ForwardList,
-            Command::ForwardRemove { local_port: 3000 },
-            Command::Inbound,
+            Command::ForwardRemoveTarget {
+                peer: "a@1.2.3.4".into(),
+                target_port: 3000,
+                local_port: None,
+            },
+            Command::ForwardRemoveTarget {
+                peer: "a@1.2.3.4".into(),
+                target_port: 3000,
+                local_port: Some(3001),
+            },
             Command::PeerGrant {
                 peers: vec!["a@1.2.3.4".into()],
                 force: false,
