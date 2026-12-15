@@ -209,6 +209,7 @@ fn peer_rows(peers: &[PeerListEntry]) -> Vec<Vec<String>> {
                     p.address.clone()
                 },
                 p.port.to_string(),
+                p.direction.to_string(),
                 if p.online { "online" } else { "offline" }.to_string(),
                 relative_time(p.since),
             ]
@@ -224,12 +225,23 @@ async fn peers(args: crate::cli::JsonArgs) -> Result<(), CliError> {
         return print_json(&result).map_err(CliError::internal);
     }
     if result.peers.is_empty() {
-        println!("no devices are authorized to access this machine");
-        eprintln!("hint: use `lanpf grant` to authorize a device");
+        println!("no devices have an authorization relationship with this machine");
+        eprintln!("hint: use `lanpf grant` to authorize a device, or grant this machine from another device");
         return Ok(());
     }
     let rows = peer_rows(&result.peers);
-    print_table(&["ID", "NAME", "ADDRESS", "PORT", "STATE", "SINCE"], &rows);
+    print_table(
+        &[
+            "ID",
+            "NAME",
+            "ADDRESS",
+            "PORT",
+            "DIRECTION",
+            "STATE",
+            "SINCE",
+        ],
+        &rows,
+    );
     Ok(())
 }
 
@@ -575,11 +587,21 @@ mod tests {
     use uuid::Uuid;
 
     fn peer_entry(id: Uuid, name: &str, online: bool) -> PeerListEntry {
+        peer_entry_with_direction(id, name, online, PeerDirection::Inbound)
+    }
+
+    fn peer_entry_with_direction(
+        id: Uuid,
+        name: &str,
+        online: bool,
+        direction: PeerDirection,
+    ) -> PeerListEntry {
         PeerListEntry {
             id,
             name: name.into(),
             address: "192.168.8.10".into(),
             port: 47811,
+            direction,
             online,
             since: 1,
             fingerprint: "00".repeat(32),
@@ -607,11 +629,22 @@ mod tests {
         ]);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0][1], "zeta");
-        assert_eq!(rows[0][4], "online");
+        assert_eq!(rows[0][5], "online");
         assert_eq!(rows[1][1], "alpha");
-        assert_eq!(rows[1][4], "offline");
+        assert_eq!(rows[1][5], "offline");
         assert_eq!(rows[2][1], "beta");
-        assert_eq!(rows[2][4], "offline");
+        assert_eq!(rows[2][5], "offline");
+    }
+
+    #[test]
+    fn peers_table_shows_direction() {
+        let rows = peer_rows(&[
+            peer_entry_with_direction(Uuid::from_u128(1), "alpha", true, PeerDirection::Inbound),
+            peer_entry_with_direction(Uuid::from_u128(2), "beta", true, PeerDirection::Outbound),
+            peer_entry_with_direction(Uuid::from_u128(3), "gamma", true, PeerDirection::Both),
+        ]);
+        let directions: Vec<&str> = rows.iter().map(|r| r[4].as_str()).collect();
+        assert_eq!(directions, vec!["inbound", "outbound", "both"]);
     }
 
     #[test]

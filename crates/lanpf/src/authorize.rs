@@ -897,23 +897,25 @@ impl Daemon {
     pub fn peer_list_json(&self) -> Result<serde_json::Value, IpcError> {
         let mut peers: Vec<PeerListEntry> = self
             .db
-            .list_allowed()
+            .list_trust()
             .map_err(internal)?
             .into_iter()
-            .map(|record| {
+            .filter_map(|record| {
+                let direction = PeerDirection::from_flags(record.may_connect, record.may_dial)?;
                 let (address, port) = match self.current_peer_addr(&record) {
                     Some(addr) => (addr.ip().to_string(), addr.port()),
                     None => (String::new(), lanpf_core::DEFAULT_AGENT_PORT),
                 };
-                PeerListEntry {
+                Some(PeerListEntry {
                     id: record.device_id,
                     name: record.name,
                     address,
                     port,
+                    direction,
                     online: self.sessions.get(record.device_id).is_some(),
                     since: record.paired_at,
                     fingerprint: fingerprint(&record.ed25519_pub),
-                }
+                })
             })
             .collect();
         peers.sort_by(|a, b| {
