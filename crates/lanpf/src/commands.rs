@@ -35,7 +35,7 @@ pub async fn dispatch(command: Commands) -> Result<(), CliError> {
         Commands::Revoke(args) => revoke(args).await,
         Commands::Peers(args) => peers(args).await,
         Commands::Forward(args) => forward(args).await,
-        Commands::Ports(args) => ports(args).await,
+        Commands::Forwards(args) => forwards(args).await,
         Commands::Unforward(args) => unforward(args).await,
         Commands::SetAddress(args) => set_address(args).await,
         Commands::Serve(args) => serve(args).await,
@@ -270,7 +270,7 @@ fn port_rows(forwards: &[ForwardInfo]) -> Vec<Vec<String>> {
         .collect()
 }
 
-async fn ports(args: crate::cli::JsonArgs) -> Result<(), CliError> {
+async fn forwards(args: crate::cli::JsonArgs) -> Result<(), CliError> {
     let paths = paths()?;
     let response = client::call(&paths, Command::ForwardList, true).await?;
     let result: ForwardListResult = decode(response.data)?;

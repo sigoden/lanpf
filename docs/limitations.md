@@ -32,14 +32,14 @@
 - TCP only; no UDP, multi-hop, NAT traversal or public relay.
 - The target must pass the server's exposure policy. A non-listening target in all mode or a covered whitelist target creates a `target_gone` rule that becomes active when the service starts; actual connections still require a Native listener on the serving side.
 - Forwarding listeners are forced to `127.0.0.1`.
-- While the peer is offline the listener stays in place but new connections close immediately; they resume when the peer returns. `lanpf ports` shows such rules as `peer_offline`.
+- While the peer is offline the listener stays in place but new connections close immediately; they resume when the peer returns. `lanpf forwards` shows such rules as `peer_offline`.
 - `PEER` (`<name>@<address>`) is a per-command view built from mDNS, the stored address and the hostname from the last authenticated hello; the UUID is the identity.
 - The daemon updates stored addresses from successful dials, mDNS, inbound sessions and `lanpf set-address`, and re-advertises within about 60 seconds of a network change. Re-advertising briefly removes the device from mDNS discovery; sessions and rules are unaffected.
 - Selectors accept a full UUID, a unique short prefix, a unique name, the current `name@address`, and a bare address; an ambiguous match exits 2 with the candidates. `lanpf unforward` resolves selectors offline without dialing.
 - Rules exist only on the consumer side; the exposing side keeps internal inbound references for lifecycle cleanup.
 - A pure consumer always dials; the UUID dialer election applies only when both sides have authorized each other.
 - A session carries at most `agent.max_streams` streams (default 256, maximum 511), opens at most `agent.max_new_streams_per_sec` per direction per second (default 100), and closes a stream idle for 30 minutes. When the stream limit is reached, the least recently active stream that has been idle for at least two minutes is closed to make room.
-- One rule per `(peer, target_port)`; one rule per local listening port; `:0` as the local port lets the OS pick a free loopback port. `lanpf ports` includes `active`, `peer_offline`, `target_gone` and `listen_error` rules.
+- One rule per `(peer, target_port)`; one rule per local listening port; `:0` as the local port lets the OS pick a free loopback port. `lanpf forwards` includes `active`, `peer_offline`, `target_gone` and `listen_error` rules.
 - Both sides must allow inbound traffic on the agent port, or dialing fails in both directions.
 - Revoking does not notify the consumer; its known-server record stays and reports offline until a later grant.
 - A session is shared by both directions; revoking one direction drops it, and the other recovers on the next dial if still authorized.

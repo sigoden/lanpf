@@ -38,7 +38,7 @@ const UUID_PREFIX_MIN: usize = 4;
 /// Hint appended to an ambiguous-selector error. Point at the commands that
 /// actually print device IDs.
 pub(crate) const DISAMBIGUATE_HINT: &str =
-    "use the full device ID shown by `lanpf peers` / `lanpf ports` to disambiguate";
+    "use the full device ID shown by `lanpf peers` / `lanpf forwards` to disambiguate";
 
 pub struct RuleListener {
     pub cancel: CancellationToken,
