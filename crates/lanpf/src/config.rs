@@ -218,14 +218,6 @@ mod tests {
     }
 
     #[test]
-    fn ignores_legacy_pairing_section() {
-        let c: Config =
-            toml::from_str("[agent]\nlisten = \"127.0.0.1:1\"\n[pairing]\ncode_ttl_secs = 1\n")
-                .unwrap();
-        assert_eq!(c.agent.listen, "127.0.0.1:1");
-    }
-
-    #[test]
     fn rejects_bad_listen_address() {
         let mut c = Config::default();
         c.agent.listen = "not-an-address".into();

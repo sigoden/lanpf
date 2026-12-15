@@ -71,9 +71,6 @@ impl Daemon {
                 .map(|p| ExposedPort {
                     port: p.port,
                     listening: true,
-                    bind: p.bind,
-                    process: p.process,
-                    user: p.user,
                 })
                 .collect();
             return ExposureView {
@@ -90,9 +87,6 @@ impl Daemon {
             .map(|p| ExposedPort {
                 port: p.port,
                 listening: true,
-                bind: p.bind,
-                process: p.process,
-                user: p.user,
             })
             .collect();
         ExposureView {

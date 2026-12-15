@@ -1,5 +1,5 @@
 //! Wire protocol: port inventory entries, control messages, the data-stream
-//! header, control messages and the grant/identity handshake messages.
+//! header and the grant/identity handshake messages.
 
 use crate::{DATA_HEADER_LEN, DATA_MAGIC};
 use serde::{Deserialize, Serialize};
@@ -12,45 +12,6 @@ pub struct PortInfo {
     /// Bind addresses, e.g. `["127.0.0.1"]` or `["0.0.0.0", "::"]`.
     #[serde(default)]
     pub bind: Vec<String>,
-    #[serde(default)]
-    pub pid: Option<u32>,
-    #[serde(default)]
-    pub process: Option<String>,
-    #[serde(default)]
-    pub user: Option<String>,
-}
-
-impl PortInfo {
-    pub fn bind_display(&self) -> String {
-        if self.bind.is_empty() {
-            "-".to_string()
-        } else {
-            self.bind.join(",")
-        }
-    }
-
-    pub fn process_display(&self) -> &str {
-        self.process.as_deref().unwrap_or("-")
-    }
-
-    pub fn user_display(&self) -> &str {
-        self.user.as_deref().unwrap_or("-")
-    }
-
-    pub fn pid_display(&self) -> String {
-        self.pid
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "-".into())
-    }
-
-    /// All concrete (non-wildcard) addresses this port is bound to.
-    pub fn concrete_binds(&self) -> Vec<String> {
-        self.bind
-            .iter()
-            .filter(|b| *b != "0.0.0.0" && *b != "::")
-            .cloned()
-            .collect()
-    }
 }
 
 /// Classification of a listening port relative to lanpf.
@@ -63,16 +24,6 @@ pub enum PortKind {
     Forward,
     /// lanpf's own agent port (and any other lanpf-owned listener).
     SelfPort,
-}
-
-impl PortKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PortKind::Native => "native",
-            PortKind::Forward => "forward",
-            PortKind::SelfPort => "self",
-        }
-    }
 }
 
 /// State of a forwarding rule (stored on the listening side).
@@ -164,12 +115,6 @@ impl ExposeMode {
 pub struct ExposedPort {
     pub port: u16,
     pub listening: bool,
-    #[serde(default)]
-    pub bind: Vec<String>,
-    #[serde(default)]
-    pub process: Option<String>,
-    #[serde(default)]
-    pub user: Option<String>,
 }
 
 /// The complete exposure view advertised to a session. In whitelist mode,
@@ -504,9 +449,6 @@ mod tests {
                 ports: vec![PortInfo {
                     port: 3000,
                     bind: vec!["127.0.0.1".into()],
-                    pid: Some(42),
-                    process: Some("node".into()),
-                    user: Some("sigo".into()),
                 }],
             },
             ControlMessage::Exposure {
@@ -514,9 +456,6 @@ mod tests {
                 ports: vec![ExposedPort {
                     port: 3000,
                     listening: true,
-                    bind: vec!["127.0.0.1".into()],
-                    process: Some("node".into()),
-                    user: Some("sigo".into()),
                 }],
                 ranges: vec![PortRange { lo: 3000, hi: 4000 }],
             },
